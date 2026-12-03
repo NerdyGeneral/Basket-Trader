@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
+import { networkMessage } from './network-diagnostics.mjs';
 
 // Official endpoint documented at robinhood.com/us/en/support/articles/onboarding-an-external-agent/.
 const MCP_URL = 'https://agent.robinhood.com/mcp/trading';
@@ -11,6 +12,7 @@ const REQUEST_TIMEOUT_MS = 25_000;
 const AUTH_TTL_MS = 10 * 60_000;
 const MAX_SCOPE_LENGTH = 4096;
 const MAX_SCOPE_TOKENS = 128;
+const MAX_SERVER_REQUESTS = 16;
 const OAUTH_SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]{1,255}$/;
 const SECRET_KEY = /^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|code[_-]?verifier|authorization|password)$/i;
 
@@ -26,23 +28,6 @@ export class RobinhoodMCPError extends Error {
 
 function fail(message, code, options) {
   return new RobinhoodMCPError(message, code, options);
-}
-
-const NETWORK_HINTS = [
-  [/^(ENOTFOUND|EAI_AGAIN|EAI_FAIL)$/, 'this computer could not look up Robinhood\'s address (DNS)'],
-  [/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ERR_TLS|ERR_SSL/, 'the secure connection could not be verified; antivirus HTTPS scanning, a VPN or proxy, or a wrong system clock are common causes'],
-  [/^(ECONNREFUSED|ECONNRESET|EACCES|EPERM|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/, 'the connection was blocked or dropped; a firewall, VPN or security program may be blocking this copy of the app'],
-];
-/** A short, secret-free reason for a failed connection: only the platform's
- * error code is read, never the message, request or response. */
-function networkReason(error) {
-  for (let current = error, depth = 0; current && typeof current === 'object' && depth < 4; current = current.cause, depth += 1) {
-    const code = current.code;
-    if (typeof code !== 'string' || !/^[A-Z][A-Z0-9_]{2,48}$/.test(code)) continue;
-    const hint = NETWORK_HINTS.find(([pattern]) => pattern.test(code))?.[1];
-    return hint ? `${code}: ${hint}` : code;
-  }
-  return '';
 }
 
 function brokerUrl(value, label) {
@@ -298,6 +283,7 @@ export class RobinhoodMCP {
   #sequence = 0; #generation = 0; #ready = false; #refreshPromise = null;
   #secrets = new Set();
   #onStateChange; #stateQueue = Promise.resolve(); #persistenceFailed = false;
+  #shuttingDown = false;
 
   constructor({ baseUrl, trustedOrigin, initialState, onStateChange, fetchImpl = globalThis.fetch, now = Date.now } = {}) {
     this.#baseUrl = applicationOrigin(baseUrl, trustedOrigin);
@@ -354,6 +340,9 @@ export class RobinhoodMCP {
       throw fail('The Robinhood connection checkpoint failed. No further broker requests were sent after that failure.', 'STATE_PERSISTENCE_FAILED');
     }
   }
+
+  /** Stop new dispatches while allowing an already-sent request to settle. */
+  beginShutdown() { this.#shuttingDown = true; }
 
   /** Clear memory synchronously; await the returned promise when using durable persistence. */
   disconnect() {
@@ -418,26 +407,35 @@ export class RobinhoodMCP {
     return value;
   }
 
-  async #request(url, init, consume) {
+  async #request(url, init, consume, { parentSignal, onDispatch, protocolReply = false, stage } = {}) {
     this.#requirePersistence();
+    // This code is deliberately excluded from callTool's uncertain-result codes:
+    // it is raised before fetch, so no request was sent by this invocation.
+    if (this.#shuttingDown && !protocolReply) throw fail('The local server is shutting down. This request was not sent.', 'LOCAL_SHUTDOWN', { status: 503, uncertain: false });
     const trusted = brokerUrl(url, 'broker');
     const controller = new AbortController();
+    const abortWithParent = () => controller.abort();
+    if (parentSignal?.aborted) controller.abort();
+    else parentSignal?.addEventListener('abort', abortWithParent, { once: true });
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     timer.unref?.();
     try {
+      if (controller.signal.aborted) throw fail(networkMessage(stage, null, true), 'TIMEOUT');
+      // This marks entry into the fetch adapter, not proof of network delivery.
+      // An opaque adapter failure after this point remains an uncertain write.
+      onDispatch?.();
       const response = await this.#fetch(trusted, { ...init, redirect: 'manual', signal: controller.signal });
       if (response.status >= 300 && response.status < 400) {
         await response.body?.cancel().catch(() => {});
         throw fail('Robinhood redirected a server request; the redirect was refused to protect credentials.', 'UNTRUSTED_REDIRECT');
       }
       if (response.redirected) throw fail('Unexpected broker redirect.', 'UNTRUSTED_REDIRECT');
-      return await consume(response);
+      return await consume(response, controller.signal);
     } catch (error) {
       if (error instanceof RobinhoodMCPError) throw error;
-      if (controller.signal.aborted) throw fail('Robinhood did not respond in time. Check order status before retrying a trade.', 'TIMEOUT');
-      const reason = networkReason(error);
-      throw fail(`Could not reach Robinhood${reason ? ` (${reason})` : ''}. Check your connection; a submitted trade may still have reached the broker.`, 'NETWORK');
-    } finally { clearTimeout(timer); }
+      if (controller.signal.aborted) throw fail(networkMessage(stage, null, true), 'TIMEOUT');
+      throw fail(networkMessage(stage, error), 'NETWORK');
+    } finally { clearTimeout(timer); parentSignal?.removeEventListener('abort', abortWithParent); }
   }
 
   async #readJson(response) {
@@ -470,7 +468,7 @@ export class RobinhoodMCP {
         throw fail(`${label} failed (HTTP ${response.status}). Reconnect or check Robinhood's account access requirements.`, 'BROKER_HTTP', { status: response.status });
       }
       return this.#readJson(response);
-    });
+    }, { stage: label });
   }
 
   async #discover() {
@@ -484,7 +482,7 @@ export class RobinhoodMCP {
       await response.body?.cancel().catch(() => {});
       if (response.status !== 401 && !response.ok) throw fail(`Robinhood connection discovery failed (HTTP ${response.status}).`, 'BROKER_HTTP', { status: response.status });
       return header;
-    });
+    }, { stage: 'Robinhood connection discovery' });
     const bearer = bearerChallenge(challenge);
     const headers = { Accept: 'application/json', 'MCP-Protocol-Version': REQUESTED_PROTOCOL };
     const resourceCandidates = bearer.resource_metadata !== undefined
@@ -626,16 +624,31 @@ export class RobinhoodMCP {
     await this.#checkpoint();
     this.#current(auth.generation);
     this.#secrets.add(code);
+    let tokenStored = false;
     try {
       const token = await this.#tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: auth.redirectUri, code_verifier: auth.verifier });
       this.#current(auth.generation);
       await this.#storeToken(token);
+      tokenStored = true;
       await this.#initialize(auth.generation);
       this.#current(auth.generation);
       this.#ready = true;
       await this.#checkpoint();
     } catch (error) {
-      if (auth.generation === this.#generation && !this.#persistenceFailed) await this.disconnect();
+      if (auth.generation === this.#generation && !this.#persistenceFailed) {
+        const transientSetup = tokenStored && !!this.#tokens &&
+          (['NETWORK', 'TIMEOUT'].includes(error.code) ||
+            (error.code === 'BROKER_HTTP' && (error.status === 404 || error.status === 429 || error.status >= 500)));
+        if (transientSetup) {
+          // OAuth succeeded. Preserve that grant and let the next account read
+          // retry MCP setup; no tools/call is replayed and no new MFA is needed.
+          this.#ready = false; this.#session = null; this.#tools.clear();
+          this.#protocol = REQUESTED_PROTOCOL;
+          await this.#checkpoint();
+          return;
+        }
+        await this.disconnect();
+      }
       throw error;
     }
   }
@@ -658,7 +671,13 @@ export class RobinhoodMCP {
         this.#current(generation);
         await this.#storeToken(token, oldRefresh);
       } catch (error) {
-        if (generation === this.#generation && !this.#persistenceFailed) await this.disconnect();
+        if (generation === this.#generation && !this.#persistenceFailed) {
+          const detail = error instanceof RobinhoodMCPError ? this.#sanitize(error.message) : 'The renewal request failed.';
+          await this.disconnect();
+          // A lost/rotated refresh response is not replayed. Once credentials
+          // are cleared, make that fact explicit to every caller, including UI.
+          throw fail(`Robinhood authorization could not be renewed. Sign in again. ${detail}`, 'AUTH_REQUIRED', { status: error.status });
+        }
         throw error;
       } finally { if (generation === this.#generation) this.#refreshPromise = null; }
     })();
@@ -666,53 +685,116 @@ export class RobinhoodMCP {
     return promise;
   }
 
-  async #readRpc(response, id) {
+  async #replyToServer(message, { generation, headers, signal, writeRequest }) {
+    this.#current(generation);
+    const reply = message.method === 'ping'
+      ? { jsonrpc: '2.0', id: message.id, result: {} }
+      : { jsonrpc: '2.0', id: message.id, error: { code: -32601, message: 'Method not found' } };
+    try {
+      // A protocol reply can let an already-dispatched operation finish while
+      // shutdown drains it. It cannot call a tool, refresh OAuth, or invoke a
+      // capability. Reuse the original authenticated context and deadline.
+      await this.#request(MCP_URL, { method: 'POST', headers, body: JSON.stringify(reply) }, async response => {
+        this.#current(generation);
+        await response.body?.cancel().catch(() => {});
+        if ([401, 403].includes(response.status)) {
+          await this.disconnect();
+          throw fail('Robinhood authorization ended while acknowledging a server request. Sign in again and check any submitted order.', 'AUTH_REQUIRED', { status: response.status });
+        }
+        if (!response.ok) {
+          if (response.status === 404) { this.#ready = false; this.#session = null; await this.#checkpoint(); }
+          throw fail(`Robinhood did not acknowledge a protocol response (HTTP ${response.status}).`, 'BROKER_HTTP', { status: response.status });
+        }
+      }, { parentSignal: signal, protocolReply: true });
+    } catch (error) {
+      // Unlike a 401 on the original tools/call, failure of this later reply
+      // cannot establish whether the original operation already succeeded.
+      if (writeRequest && error instanceof RobinhoodMCPError) error.uncertain = true;
+      throw error;
+    }
+  }
+
+  async #readRpc(response, id, context) {
     const contentType = response.headers.get('content-type') ?? '';
-    const matching = payload => {
+    let serverRequests = 0;
+    const matching = async payload => {
       const messages = Array.isArray(payload) ? payload : [payload];
-      return messages.find(item => isRecord(item) && item.jsonrpc === '2.0' && item.id === id && ('result' in item || 'error' in item));
+      let result;
+      for (const message of messages) {
+        if (!isRecord(message) || message.jsonrpc !== '2.0') continue;
+        if (typeof message.method === 'string') {
+          if (!Object.hasOwn(message, 'id')) continue; // Notifications have no reply.
+          if (!((typeof message.id === 'string' && message.id.length <= 1024) ||
+                (typeof message.id === 'number' && Number.isFinite(message.id)))) {
+            throw fail('Robinhood returned an invalid server request identifier.', 'INVALID_RESPONSE');
+          }
+          if (++serverRequests > MAX_SERVER_REQUESTS) throw fail('Robinhood exceeded the protocol request limit for one response.', 'RESPONSE_TOO_LARGE');
+          await this.#replyToServer(message, context);
+        } else if (message.id === id && ('result' in message || 'error' in message)) {
+          // A JSON-RPC reply must have exactly one outcome. Do not silently
+          // select the last of conflicting replies for the same request.
+          if (result || ('result' in message && 'error' in message)) {
+            throw fail('Robinhood returned conflicting responses for one request.', 'INVALID_RESPONSE');
+          }
+          result = message;
+        }
+      }
+      return result;
     };
     if (/^application\/json(?:\s*;|$)/i.test(contentType)) {
-      const found = matching(await this.#readJson(response));
+      const found = await matching(await this.#readJson(response));
       if (!found) throw fail('Robinhood returned a response for an unexpected request.', 'INVALID_RESPONSE');
       return found;
     }
     if (!/^text\/event-stream(?:\s*;|$)/i.test(contentType) || !response.body) throw fail('Robinhood returned an unsupported response format.', 'INVALID_RESPONSE');
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
-    let size = 0, buffer = '', data = [];
-    const event = () => {
+    let size = 0, buffer = '', data = [], skipLF = false;
+    const event = async () => {
       if (!data.length) return null;
       const text = data.join('\n'); data = [];
+      // MCP permits an id with empty data to prime a resumable SSE stream.
+      if (text === '') return null;
       let parsed;
       try { parsed = JSON.parse(text); } catch { throw fail('Robinhood returned malformed streaming JSON.', 'INVALID_RESPONSE'); }
       return matching(parsed);
     };
+    const line = async value => {
+      if (value === '') return event();
+      if (value.startsWith('data:')) data.push(value.slice(5).replace(/^ /, ''));
+      return null;
+    };
     try {
       while (true) {
         const chunk = await reader.read();
-        if (chunk.done) {
-          buffer += decoder.decode();
-          if (buffer.startsWith('data:')) data.push(buffer.slice(5).replace(/^ /, '').replace(/\r$/, ''));
-          const found = event();
-          if (found) return found;
-          throw fail('Robinhood closed the stream before returning the order response. Check status before retrying.', 'INVALID_RESPONSE');
+        if (!chunk.done) {
+          size += chunk.value.byteLength;
+          if (size > MAX_BYTES) throw fail('Robinhood returned an oversized stream.', 'RESPONSE_TOO_LARGE');
         }
-        size += chunk.value.byteLength;
-        if (size > MAX_BYTES) throw fail('Robinhood returned an oversized stream.', 'RESPONSE_TOO_LARGE');
-        buffer += decoder.decode(chunk.value, { stream: true });
+        let decoded = chunk.done ? decoder.decode() : decoder.decode(chunk.value, { stream: true });
+        if (skipLF && decoded) { if (decoded.startsWith('\n')) decoded = decoded.slice(1); skipLF = false; }
+        buffer += decoded;
         let newline;
-        while ((newline = buffer.indexOf('\n')) >= 0) {
-          const line = buffer.slice(0, newline).replace(/\r$/, '');
+        while ((newline = buffer.search(/[\r\n]/)) >= 0) {
+          const value = buffer.slice(0, newline), separator = buffer[newline];
           buffer = buffer.slice(newline + 1);
-          if (line === '') { const found = event(); if (found) return found; }
-          else if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /, ''));
+          if (separator === '\r') {
+            if (buffer.startsWith('\n')) buffer = buffer.slice(1);
+            else if (!buffer) skipLF = true;
+          }
+          const found = await line(value);
+          if (found) return found;
+        }
+        if (chunk.done) {
+          // SSE dispatch requires an empty line. At EOF an unterminated event
+          // is discarded, even if its partial data happens to be valid JSON.
+          throw fail('Robinhood closed the stream before returning a complete response. Check status before retrying.', 'INVALID_RESPONSE');
         }
       }
     } finally { await reader.cancel().catch(() => {}); }
   }
 
-  async #rpc(method, params, { notification = false, initializing = false } = {}) {
+  async #rpc(method, params, { notification = false, initializing = false, onDispatch, writeRequest = false } = {}) {
     const generation = this.#generation;
     await this.#ensureToken();
     this.#current(generation);
@@ -721,7 +803,7 @@ export class RobinhoodMCP {
     this.#current(generation);
     const headers = { Authorization: `Bearer ${this.#tokens.accessToken}`, 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': this.#protocol };
     if (this.#session && !initializing) headers['Mcp-Session-Id'] = this.#session;
-    return this.#request(MCP_URL, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', ...(id === undefined ? {} : { id }), method, ...(params === undefined ? {} : { params }) }) }, async response => {
+    return this.#request(MCP_URL, { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', ...(id === undefined ? {} : { id }), method, ...(params === undefined ? {} : { params }) }) }, async (response, signal) => {
       this.#current(generation);
       if ([401, 403].includes(response.status)) {
         await response.body?.cancel().catch(() => {});
@@ -734,18 +816,19 @@ export class RobinhoodMCP {
         throw fail(`Robinhood returned HTTP ${response.status}. Check order status before retrying a trade.`, 'BROKER_HTTP', { status: response.status });
       }
       if (notification) { await response.body?.cancel().catch(() => {}); return undefined; }
-      const message = await this.#readRpc(response, id);
+      const session = initializing ? response.headers.get('mcp-session-id') : this.#session;
+      if (session !== null && !/^[\x21-\x7E]{1,2048}$/.test(session)) throw fail('Robinhood returned an invalid session identifier.', 'INVALID_RESPONSE');
+      const replyHeaders = { ...headers, ...(session ? { 'Mcp-Session-Id': session } : {}) };
+      const message = await this.#readRpc(response, id, { generation, headers: replyHeaders, signal, writeRequest });
       this.#current(generation);
       if (message.error) throw fail(`Robinhood rejected the MCP request (${Number.isSafeInteger(message.error.code) ? message.error.code : 'protocol error'}). Check the connection and broker account permissions.`, 'MCP_ERROR');
       if (initializing) {
-        const session = response.headers.get('mcp-session-id');
-        if (session && !/^[\x21-\x7E]{1,2048}$/.test(session)) throw fail('Robinhood returned an invalid session identifier.', 'INVALID_RESPONSE');
         this.#session = session;
         if (session) this.#secrets.add(session);
         await this.#checkpoint();
       }
       return message.result;
-    });
+    }, { onDispatch });
   }
 
   async #initialize(generation) {
@@ -783,10 +866,11 @@ export class RobinhoodMCP {
     if (!isRecord(args)) throw fail('Tool arguments must be an object.', 'INVALID_ARGUMENTS');
     checkSchema(args, this.#tools.get(resolved).inputSchema);
     const readOnly = /^(?:robinhood_)?(?:get_|review_|preview_)/.test(resolved) || /^(?:robinhood_)?search$/.test(resolved);
+    let dispatched = false;
     try {
       // Intentionally exactly one send. Never replay a tools/call after a timeout,
       // HTTP error, expired session, or ambiguous broker response.
-      const result = await this.#rpc('tools/call', { name: resolved, arguments: args });
+      const result = await this.#rpc('tools/call', { name: resolved, arguments: args }, { onDispatch: () => { dispatched = true; }, writeRequest: !readOnly });
       if (!isRecord(result)) throw fail('Robinhood returned an invalid tool result.', 'INVALID_RESPONSE');
       const rejectFailed = value => {
         if (!explicitFailure(value) && !explicitFailure(value?.data)) return;
@@ -795,21 +879,28 @@ export class RobinhoodMCP {
         throw error;
       };
       rejectFailed(result);
-      if (result.structuredContent !== undefined) {
-        rejectFailed(result.structuredContent);
-        return this.#sanitize(result.structuredContent);
-      }
       const blocks = Array.isArray(result.content) ? result.content.filter(item => item?.type === 'text' && typeof item.text === 'string') : [];
+      const parsedBlocks = [];
+      // Validate all machine-readable blocks before accepting any success.
+      // An explicit error after a successful-looking block is still an error.
       for (const block of blocks) {
         let parsed;
         try { parsed = JSON.parse(block.text); } catch { continue; }
         rejectFailed(parsed);
-        return this.#sanitize(parsed);
+        if (isRecord(parsed)) parsedBlocks.push(parsed);
       }
+      if (result.structuredContent !== undefined) {
+        rejectFailed(result.structuredContent);
+        return this.#sanitize(result.structuredContent);
+      }
+      if (parsedBlocks.length > 1 && parsedBlocks.some(value => JSON.stringify(value) !== JSON.stringify(parsedBlocks[0]))) {
+        throw fail('Robinhood returned multiple conflicting tool results. Check Activity before retrying.', 'INVALID_RESPONSE');
+      }
+      if (parsedBlocks.length) return this.#sanitize(parsedBlocks[0]);
       if (blocks.length) return { content: this.#sanitize(blocks) };
       return this.#sanitize(result);
     } catch (error) {
-      if (!readOnly && error instanceof RobinhoodMCPError && ['NETWORK', 'TIMEOUT', 'BROKER_HTTP', 'INVALID_RESPONSE', 'RESPONSE_TOO_LARGE', 'MCP_ERROR', 'BROKER_TOOL_ERROR', 'CONNECTION_CHANGED', 'UNTRUSTED_REDIRECT', 'STATE_PERSISTENCE_FAILED'].includes(error.code)) error.uncertain = true;
+      if (!readOnly && dispatched && error instanceof RobinhoodMCPError && ['NETWORK', 'TIMEOUT', 'BROKER_HTTP', 'INVALID_RESPONSE', 'RESPONSE_TOO_LARGE', 'MCP_ERROR', 'BROKER_TOOL_ERROR', 'CONNECTION_CHANGED', 'UNTRUSTED_REDIRECT', 'STATE_PERSISTENCE_FAILED'].includes(error.code)) error.uncertain = true;
       throw error;
     }
   }

@@ -2,11 +2,13 @@ import http from 'node:http';
 import { readFile, open, mkdir, rename, stat } from 'node:fs/promises';
 import { dirname, join, resolve, extname, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomBytes, timingSafeEqual } from 'node:crypto';
+import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { createInterface } from 'node:readline';
 import { RobinhoodMCP } from './robinhood-mcp.mjs';
 import { BrokerService, AppError } from './broker-service.mjs';
 import { LocalConnectionSession } from './connection-session.mjs';
+import { LocalShutdown } from './shutdown.mjs';
 import { oauthCallbackArguments, oauthCallbackResult } from '../lib/oauth-callback.mjs';
 import { APP_VERSION } from '../lib/app-version.mjs';
 
@@ -17,6 +19,7 @@ const journalPath = join(dataRoot, 'order-journal.json');
 const port = 4179;
 const origin = `http://127.0.0.1:${port}`;
 const session = randomBytes(32).toString('hex');
+const instanceId = randomUUID();
 const cookie = `basket_session=${session}; HttpOnly; SameSite=Strict; Path=/`;
 const mcp = new RobinhoodMCP({ baseUrl: origin });
 const journalFailureMessage = 'The local order journal could not be read. Trading is disabled. Preserve local/data/order-journal.json and review your Robinhood Activity before repairing the journal.';
@@ -102,18 +105,32 @@ function safeError(error) {
   // Tokens are kept in the MCP class and never interpolated into server errors or logs.
   return { error: error instanceof Error ? error.message : 'The request could not be completed.', ...(typeof error.code === 'string' ? { code: error.code } : {}), ...(error.details !== undefined ? { details: error.details } : {}) };
 }
+function stoppingResponse(res) {
+  return send(res, 503, { error: 'Basket Studio is shutting down. Restart the local app before making another request.', code: 'LOCAL_SHUTDOWN' }, { Connection: 'close' });
+}
+function runAction(res, action, input) {
+  shutdown.trackResponse(res);
+  return connection.run(action, input);
+}
 const server = http.createServer(async (req, res) => {
   // Exact Host + Origin validation blocks DNS rebinding and cross-site requests.
   if (req.headers.host !== `127.0.0.1:${port}`) return send(res, 403, { error: 'Open the app using its 127.0.0.1 address.' });
   try {
     const url = new URL(req.url || '/', origin);
     if (url.origin !== origin) return send(res, 403, { error: 'Open the app using its 127.0.0.1 address.' });
+    const observesShutdown = (req.method === 'GET' && ['/', '/api/broker/status'].includes(url.pathname)) || (req.method === 'POST' && url.pathname === '/api/broker/shutdown');
+    if (shutdown.stopping && !observesShutdown) return stoppingResponse(res);
     if (url.pathname === '/oauth/callback' && req.method === 'GET') {
       try {
-        await connection.run('callback', oauthCallbackArguments(url, origin));
+        console.log('[OAuth] Callback received. Verifying state and authorization.');
+        await runAction(res, 'callback', oauthCallbackArguments(url, origin));
+        console.log(mcp.connected() ? '[OAuth] Authorization and MCP setup completed. Account verification is still required.' : '[OAuth] Authorization saved; MCP setup will be retried on the next account read.');
         res.writeHead(303, { ...baseHeaders(), 'Set-Cookie': cookie, Location: '/?connected=1' });
       } catch (error) {
-        res.writeHead(303, { ...baseHeaders(), Location: `/?connection_error=${oauthCallbackResult(error)}` });
+        const result = oauthCallbackResult(error);
+        // Fixed labels only: never log provider error text, URLs, state or codes.
+        console.log(`[OAuth] Callback not completed (${result}).`);
+        res.writeHead(303, { ...baseHeaders(), Location: `/?connection_error=${result}` });
       }
       res.end(); return;
     }
@@ -122,37 +139,56 @@ const server = http.createServer(async (req, res) => {
       if (req.method === 'POST') {
         if (req.headers.origin !== origin || (req.headers['sec-fetch-site'] && req.headers['sec-fetch-site'] !== 'same-origin')) return send(res, 403, { error: 'Cross-site requests are blocked.' });
         const input = await body(req);
+        if (url.pathname === '/api/broker/shutdown') {
+          if (input.confirm !== true) throw new AppError('Explicitly confirm that you want to stop the local server.');
+          if (input.expectedInstanceId !== undefined && input.expectedInstanceId !== instanceId) throw new AppError('The running server changed. Check its status before stopping it.', 409);
+          shutdown.start({ response: res });
+          return send(res, 202, { shuttingDown: true, message: 'Basket Studio is shutting down. Wait for the local server to stop before restarting.' }, { Connection: 'close' });
+        }
+        // A request may have been waiting for its body when shutdown began.
+        if (shutdown.stopping) return stoppingResponse(res);
         if (url.pathname === '/api/broker/connect') {
-          return send(res, 200, await connection.run('connect'));
+          console.log(`[OAuth] Starting discovery and registration for ${origin}/oauth/callback.`);
+          try {
+            const result = await runAction(res, 'connect');
+            console.log('[OAuth] Authorization link created. Waiting for Robinhood to return to the local callback.');
+            return send(res, 200, result);
+          } catch (error) {
+            const categories = new Set(['AUTH_UNAVAILABLE', 'REGISTRATION_UNAVAILABLE', 'INVALID_METADATA', 'UNTRUSTED_ENDPOINT', 'UNTRUSTED_REDIRECT', 'BROKER_HTTP', 'NETWORK', 'TIMEOUT', 'CONNECTION_BUSY', 'LOCAL_SHUTDOWN']);
+            const category = categories.has(error?.code) ? error.code : 'connection_failed';
+            console.log(`[OAuth] Authorization link not created (${category}).`);
+            if (['NETWORK', 'TIMEOUT'].includes(category)) console.log(`[OAuth] ${error.message}`);
+            throw error;
+          }
         }
         if (url.pathname === '/api/broker/disconnect') {
-          return send(res, 200, await connection.run('disconnect'));
+          return send(res, 200, await runAction(res, 'disconnect'));
         }
-        if (url.pathname === '/api/broker/balances') return send(res, 200, await connection.run('balances', input));
-        if (url.pathname === '/api/broker/snapshot') return send(res, 200, await connection.run('snapshot', input));
-        if (url.pathname === '/api/broker/performance') return send(res, 200, await connection.run('performance', input));
-        if (url.pathname === '/api/broker/baskets') return send(res, 200, await connection.run('editBaskets', input));
-        if (url.pathname === '/api/broker/basket-snapshot') return send(res, 200, await connection.run('basketSnapshot', input));
-        if (url.pathname === '/api/broker/basket-assign') return send(res, 200, await connection.run('assignBasket', input));
-        if (url.pathname === '/api/broker/basket-reconcile') return send(res, 200, await connection.run('reconcileBaskets', input));
-        if (url.pathname === '/api/broker/analytics') return send(res, 200, await connection.run('analytics', input));
-        if (url.pathname === '/api/broker/cash-flow') return send(res, 200, await connection.run('cashFlow', input));
+        if (url.pathname === '/api/broker/balances') return send(res, 200, await runAction(res, 'balances', input));
+        if (url.pathname === '/api/broker/snapshot') return send(res, 200, await runAction(res, 'snapshot', input));
+        if (url.pathname === '/api/broker/performance') return send(res, 200, await runAction(res, 'performance', input));
+        if (url.pathname === '/api/broker/baskets') return send(res, 200, await runAction(res, 'editBaskets', input));
+        if (url.pathname === '/api/broker/basket-snapshot') return send(res, 200, await runAction(res, 'basketSnapshot', input));
+        if (url.pathname === '/api/broker/basket-assign') return send(res, 200, await runAction(res, 'assignBasket', input));
+        if (url.pathname === '/api/broker/basket-reconcile') return send(res, 200, await runAction(res, 'reconcileBaskets', input));
+        if (url.pathname === '/api/broker/analytics') return send(res, 200, await runAction(res, 'analytics', input));
+        if (url.pathname === '/api/broker/cash-flow') return send(res, 200, await runAction(res, 'cashFlow', input));
         if (url.pathname === '/api/broker/review') {
           if (journalError) throw new AppError(journalError, 503);
-          return send(res, 200, await connection.run('review', input));
+          return send(res, 200, await runAction(res, 'review', input));
         }
         if (url.pathname === '/api/broker/submit') {
           if (journalError) throw new AppError(journalError, 503);
-          return send(res, 200, await connection.run('submit', input));
+          return send(res, 200, await runAction(res, 'submit', input));
         }
-        if (url.pathname === '/api/broker/refresh') return send(res, 200, await connection.run('refresh', input));
-        if (url.pathname === '/api/broker/acknowledge') return send(res, 200, await connection.run('acknowledge', input));
+        if (url.pathname === '/api/broker/refresh') return send(res, 200, await runAction(res, 'refresh', input));
+        if (url.pathname === '/api/broker/acknowledge') return send(res, 200, await runAction(res, 'acknowledge', input));
       }
       if (req.method === 'GET') {
         if (url.pathname === '/api/broker/status') {
-          return send(res, 200, { ...connection.status(!journalError), appVersion: APP_VERSION, ...(journalError ? { error: journalError } : {}) });
+          return send(res, 200, { ...connection.status(!journalError && !shutdown.stopping), appVersion: APP_VERSION, application: 'basket-studio', instanceId, localShutdownAvailable: true, shuttingDown: shutdown.stopping, ...(journalError ? { error: journalError } : {}) });
         }
-        if (url.pathname === '/api/broker/accounts') return send(res, 200, { accounts: await connection.run('accounts') });
+        if (url.pathname === '/api/broker/accounts') return send(res, 200, { accounts: await runAction(res, 'accounts') });
         if (url.pathname === '/api/broker/history') return send(res, 200, service.history());
         if (url.pathname === '/api/broker/baskets') return send(res, 200, service.basketList());
       }
@@ -177,21 +213,38 @@ const server = http.createServer(async (req, res) => {
     send(res, status, safeError(error));
   }
 });
+let terminal;
+const shutdown = new LocalShutdown({
+  server, connection,
+  async flushJournal() {
+    await journalQueue;
+    // Persist the final state only after active work settles. A malformed
+    // original journal is preserved byte-for-byte and is never overwritten.
+    if (!journalError) await service.saveJournal();
+    await journalQueue;
+  },
+  disconnect: () => mcp.disconnect(),
+  closeInput() { terminal?.close(); process.stdin.pause(); },
+});
 server.headersTimeout = 10_000;
 server.requestTimeout = 180_000;
 server.on('error', error => {
-  console.error(error.code === 'EADDRINUSE' ? `Basket Studio ${APP_VERSION} did not start because port ${port} is already in use. Close the terminal for the older running copy, then run this launcher again. A browser tab at ${origin} may still show the older copy until you restart it.` : 'The local server could not start.');
+  console.error(error.code === 'EADDRINUSE' ? `Basket Studio ${APP_VERSION} did not start because port ${port} is already in use. Use Stop Basket Studio or stop-windows.cmd to stop the older copy, then run this launcher again. A browser tab at ${origin} may still show the older copy until you restart it.` : 'The local server could not start.');
   process.exitCode = 1;
 });
 server.listen(port, '127.0.0.1', () => {
   console.log(`Basket Studio is running at ${origin}`);
   console.log(`Version ${APP_VERSION}`);
-  console.log('Keep this window open. Closing it disconnects Robinhood and clears sign-in tokens.');
+  console.log(`OAuth callback: ${origin}/oauth/callback (keep this terminal open during sign-in).`);
+  console.log('To stop: use Shut down local app in the app, run stop-windows.cmd, press Ctrl+C, or type q then Enter here.');
+  terminal = createInterface({ input: process.stdin, terminal: false });
+  terminal.on('line', line => { if (['q', 'quit', 'exit', 'stop'].includes(line.trim().toLowerCase())) shutdown.start(); });
   if (journalError) console.error(journalError);
   if (process.argv.includes('--open')) {
     const [command, args] = process.platform === 'win32' ? ['cmd', ['/c', 'start', '', origin]] : process.platform === 'darwin' ? ['open', [origin]] : ['xdg-open', [origin]];
     const child = spawn(command, args, { stdio: 'ignore', detached: true }); child.on('error', () => {}); child.unref();
   }
 });
-function shutdown() { mcp.disconnect(); server.close(); }
-process.on('SIGINT', shutdown); process.on('SIGTERM', shutdown);
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP', ...(process.platform === 'win32' ? ['SIGBREAK'] : [])]) {
+  process.on(signal, () => shutdown.start());
+}

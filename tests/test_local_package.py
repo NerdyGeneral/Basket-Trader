@@ -60,6 +60,11 @@ class PackageTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'postcss.config.mjs'):
             packager.package(self.root / 'output.zip')
 
+    def test_refuses_package_without_standalone_stop_helper(self):
+        (self.root / 'local/stop.mjs').unlink()
+        with self.assertRaisesRegex(ValueError, 'local/stop.mjs'):
+            packager.package(self.root / 'output.zip')
+
     def test_packaged_source_and_assets_match_manifest_and_exclude_private_state(self):
         (self.root / 'local/data').mkdir()
         (self.root / 'local/data/order-journal.json').write_text('{"private":"financial-record"}')
@@ -78,6 +83,8 @@ class PackageTests(unittest.TestCase):
                 self.assertEqual(packager.digest(archive.read('Basket-Studio/local/web/' + path)), expected)
             for path, expected in metadata['source_files'].items():
                 self.assertEqual(packager.digest(archive.read('Basket-Studio/source/' + path)), expected)
+            for path, expected in metadata['runtime_files'].items():
+                self.assertEqual(packager.digest(archive.read('Basket-Studio/' + path)), expected)
             source = json.loads(archive.read('Basket-Studio/source/package.json'))
             self.assertIn('tests/local-server.test.mjs', source['scripts']['test'])
 

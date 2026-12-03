@@ -109,6 +109,83 @@ function position(symbol = 'AAPL', quantity = '12', available = '10.1234567') {
   return { symbol, quantity, shares_available_for_sells: available };
 }
 
+test('shutdown records the already-dispatched order result and leaves later basket orders unsent', async () => {
+  let release, entered;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const h = harness({ async tool(name, args, { defaultTool }) {
+    if (name === 'place_equity_order') { entered(); await blocked; }
+    return defaultTool(name, args);
+  } });
+  const review = await h.service.review(buyInput());
+  const active = h.service.submit({ reviewId: review.reviewId, confirm: true });
+  await started;
+  assert.equal(h.journals.at(-1)[0].orders[0].state, 'submitting');
+  h.service.beginShutdown();
+  release();
+  const result = await active;
+  assert.deepEqual(result.orders.map(row => row.state), ['queued', 'not_sent']);
+  assert.equal(result.stopped, true);
+  assert.equal(result.needsReconciliation, false);
+  assert.match(result.message, /local server was stopped/);
+  assert.equal(h.places().length, 1);
+  assert.deepEqual(h.journals.at(-1)[0].orders.map(row => row.state), ['queued', 'not_sent']);
+  const restored = harness({ initialBatches: h.journals.at(-1) });
+  assert.deepEqual(restored.service.history().batches[0].orders.map(row => row.state), ['queued', 'not_sent']);
+  assert.equal(restored.places().length, 0);
+});
+
+test('shutdown during the pre-dispatch journal flush prevents dispatch and persists not_sent', async () => {
+  let h;
+  h = harness({ async persist(snapshot) {
+    if (snapshot[0]?.orders[0]?.state === 'submitting') h.service.beginShutdown();
+  } });
+  const review = await h.service.review(buyInput());
+  const result = await h.service.submit({ reviewId: review.reviewId, confirm: true });
+  assert.equal(h.places().length, 0);
+  assert.deepEqual(result.orders.map(row => row.state), ['not_sent', 'not_sent']);
+  assert.deepEqual(h.journals.at(-1)[0].orders.map(row => row.state), ['not_sent', 'not_sent']);
+  assert.equal(result.needsReconciliation, false);
+});
+
+test('an ambiguous dispatched result during shutdown is saved as unknown and never retried', async () => {
+  let release, entered;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const h = harness({ async tool(name, args, { defaultTool }) {
+    if (name === 'place_equity_order') {
+      entered(); await blocked;
+      const error = new Error('Fixture response lost after dispatch.'); error.uncertain = true; throw error;
+    }
+    return defaultTool(name, args);
+  } });
+  const review = await h.service.review(buyInput());
+  const active = h.service.submit({ reviewId: review.reviewId, confirm: true });
+  await started;
+  h.service.beginShutdown();
+  release();
+  const result = await active;
+  assert.deepEqual(result.orders.map(row => row.state), ['unknown', 'not_sent']);
+  assert.equal(result.needsReconciliation, true);
+  assert.equal(h.places().length, 1);
+  assert.deepEqual(h.journals.at(-1)[0].orders.map(row => row.state), ['unknown', 'not_sent']);
+});
+
+test('the transport shutdown gate remains definitely unsent even after the submitting checkpoint', async () => {
+  const h = harness({ async tool(name, args, { defaultTool }) {
+    if (name === 'place_equity_order') {
+      const error = new Error('The local server is shutting down. This request was not sent.');
+      error.code = 'LOCAL_SHUTDOWN'; error.uncertain = false; throw error;
+    }
+    return defaultTool(name, args);
+  } });
+  const review = await h.service.review(buyInput());
+  const result = await h.service.submit({ reviewId: review.reviewId, confirm: true });
+  assert.deepEqual(result.orders.map(row => row.state), ['not_sent', 'not_sent']);
+  assert.equal(result.needsReconciliation, false);
+  assert.deepEqual(h.journals.at(-1)[0].orders.map(row => row.state), ['not_sent', 'not_sent']);
+});
+
 test('basket valuations reject mismatched, undated, future, invalid and conflicting quotes', async t => {
   const cases = [
     ['different ticker inside the quote', quote => [{ symbol: 'AAPL', quote: { ...quote, symbol: 'MSFT' } }]],
@@ -896,4 +973,18 @@ test('a review that expires after the first order is sent still completes the co
   const batch2 = await h2.service.submit({ reviewId: review2.reviewId, confirm: true });
   assert.deepEqual(batch2.orders.map(row => row.state), ['queued', 'not_sent']);
   assert.match(batch2.orders[1].error, /Buying power changed/);
+});
+
+test('review expiry during the durable pre-dispatch checkpoint prevents the order', async () => {
+  let h;
+  h = harness({ async persist(snapshot) {
+    if (snapshot[0]?.orders[0]?.state === 'submitting') h.advance(180_001);
+  } });
+  const review = await h.service.review(buyInput());
+  const batch = await h.service.submit({ reviewId: review.reviewId, confirm: true });
+  assert.equal(h.places().length, 0);
+  assert.deepEqual(batch.orders.map(row => row.state), ['not_sent', 'not_sent']);
+  assert.deepEqual(h.journals.at(-1)[0].orders.map(row => row.state), ['not_sent', 'not_sent']);
+  assert.equal(batch.needsReconciliation, false);
+  assert.match(batch.message, /expired while saving/);
 });

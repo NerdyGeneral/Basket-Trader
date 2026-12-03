@@ -241,6 +241,7 @@ export class BrokerService {
     this.batches = restoreBatches(initialBatches);
     this.reviews = restoreReviews(initialReviews, this.batches);
     this.busy = false;
+    this.shuttingDown = false;
     for (const batch of this.batches) {
       let interrupted = false;
       for (const order of batch.orders) if (order.state === 'submitting') {
@@ -252,6 +253,13 @@ export class BrokerService {
     }
   }
   exportState() { return structuredClone({ version: 1, reviews: [...this.reviews.values()], batches: this.batches, performanceHistory: this.performanceHistory, basketBook: this.book.exportState(), analyticsState: this.analyticsState }); }
+  beginShutdown() { this.shuttingDown = true; }
+  requireRunning() {
+    if (!this.shuttingDown) return;
+    const error = new AppError('The local server is shutting down. No further orders will be sent.', 503);
+    error.code = 'LOCAL_SHUTDOWN';
+    throw error;
+  }
   basketList() { return this.book.list(); }
   bookError(error) {
     if (error instanceof AppError) return error;
@@ -636,6 +644,7 @@ export class BrokerService {
     else await this.persist(this.batches);
   }
   async submit({ reviewId, confirm }) {
+    this.requireRunning();
     if (confirm !== true || typeof reviewId !== 'string' || !UUID.test(reviewId)) throw new AppError('Review this basket and explicitly confirm its orders.');
     const review = this.reviews.get(reviewId);
     if (!review) throw new AppError('This review is unavailable. Prepare a new review before trading.', 409);
@@ -672,12 +681,20 @@ export class BrokerService {
         }
       }
       if (Date.parse(review.expiresAt) <= this.now()) throw new AppError('This review expired during account checks. Prepare a new review.', 409);
+      this.requireRunning();
       const batch = { batchId: randomUUID(), createdAt: new Date(this.now()).toISOString(), accountNumber: review.accountNumber, accountLabel: review.accountLabel, accountLast4: review.accountNumber.slice(-4), ...(review.basketId ? { basketId: review.basketId, name: review.basketName } : {}), stopped: false, needsReconciliation: false, orders: review.orders.map(row => ({ symbol: row.symbol, side: row.side, state: 'not_sent', amount: row.estimatedAmount, ...(row.quantity ? { quantity: row.quantity } : {}), refId: row.ref_id })) };
       this.batches.push(batch); review.batchId = batch.batchId;
       // Persist BEFORE any network write. If disk persistence fails, no order is placed.
       await this.saveJournal();
       for (let i = 0; i < review.orders.length; i++) {
         const row = review.orders[i], outcome = batch.orders[i];
+        const stoppedLocally = () => {
+          if (!this.shuttingDown) return false;
+          batch.stopped = true;
+          batch.stopReason = 'The local server was stopped. Remaining orders were not sent; orders already submitted may remain active.';
+          return true;
+        };
+        if (stoppedLocally()) break;
         // Expiry gates only the start of dispatch. Once the first order is sent,
         // the confirmed batch continues so the clock cannot split it; every later
         // order still gets the fresh funds and holdings checks below.
@@ -714,8 +731,20 @@ export class BrokerService {
           batch.stopReason = 'The review expired during fresh account verification. No orders were sent.';
           break;
         }
+        if (stoppedLocally()) break;
         outcome.state = 'submitting';
         await this.saveJournal();
+        // A stop can arrive while the pre-dispatch journal is being flushed.
+        // Restore not_sent here instead of recording a rejected broker order.
+        if (stoppedLocally()) { outcome.state = 'not_sent'; break; }
+        // The durable write is an await boundary: an approval can expire while
+        // the disk is slow. Never start dispatch after the approval deadline.
+        if (i === 0 && Date.parse(review.expiresAt) <= this.now()) {
+          outcome.state = 'not_sent';
+          batch.stopped = true;
+          batch.stopReason = 'The review expired while saving the pre-dispatch journal. No orders were sent.';
+          break;
+        }
         try {
           const { estimatedAmount, market_data_disclosure, order_checks, ...args } = row;
           const result = payload(await this.mcp.callTool('place_equity_order', args));
@@ -737,7 +766,8 @@ export class BrokerService {
             batch.stopped = true; batch.needsReconciliation = true;
           }
         } catch (error) {
-          outcome.state = error.uncertain === false ? 'rejected' : 'unknown';
+          outcome.state = error.code === 'LOCAL_SHUTDOWN' && error.uncertain === false ? 'not_sent' : error.uncertain === false ? 'rejected' : 'unknown';
+          if (outcome.state === 'not_sent') batch.stopReason = 'The local server was stopped. Remaining orders were not sent; orders already submitted may remain active.';
           outcome.error = error.message || 'The order result is unknown. Check Robinhood before trying again.';
           if (error.details !== undefined) outcome.brokerDetails = error.details;
           batch.stopped = true; batch.needsReconciliation = outcome.state === 'unknown';

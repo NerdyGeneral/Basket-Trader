@@ -22,3 +22,9 @@ test('callback redirects only contain fixed public labels, never provider error 
   assert.equal(oauthCallbackResult({ code: 'CONNECTION_BUSY' }), 'busy');
   assert.equal(oauthCallbackResult({ code: 'private-secret', message: 'private-code' }), 'connection_failed');
 });
+
+test('only the exact callback target without credentials or fragments is accepted', () => {
+  for (const url of [`${origin}/elsewhere?code=x`, `${origin}/oauth/callback#fragment`, 'https://user:password@basket.example/oauth/callback?code=x']) {
+    assert.throws(() => oauthCallbackArguments(url, origin), { code: 'STATE_MISMATCH' });
+  }
+});

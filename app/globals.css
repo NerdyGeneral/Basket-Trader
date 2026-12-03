@@ -4044,3 +4044,17 @@ input, select, textarea {
     transition: none!important;
   }
 }
+
+/* Local process controls share the existing navy and CRT visual language. */
+.sidebar-shutdown{display:flex;align-items:center;gap:10px;width:100%;padding:12px 10px;margin:4px 0 12px;background:transparent;border:1px solid var(--line);border-radius:8px;color:var(--muted);text-align:left;font-size:12px}
+.sidebar-shutdown:hover{color:var(--accent);background:var(--surface-raised);border-color:#42678b}
+.local-server-card{display:flex;align-items:center;justify-content:space-between;gap:24px;padding:22px;margin:20px 0;border:1px solid var(--line);border-radius:12px;background:var(--surface)}
+.local-server-card h3{margin:8px 0;font-size:17px}.local-server-card p{color:var(--muted);line-height:1.7;max-width:460px}.local-server-card .button{flex-shrink:0}
+.shutdown-confirm-copy{display:grid;gap:14px;color:var(--muted);line-height:1.75}.shutdown-confirm-copy strong{color:var(--ink);font-weight:500}
+.shutdown-page{min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:48px 24px;background:radial-gradient(ellipse at 50% 0%,#122d4b 0%,var(--paper) 65%)}
+.shutdown-brand{margin-bottom:32px;width:200px}.shutdown-brand svg{max-width:100%;height:auto}
+.shutdown-card{width:min(100%,600px);padding:40px;border:1px solid var(--line);border-radius:18px;background:var(--surface);box-shadow:0 24px 80px #0004}
+.shutdown-symbol{display:flex;width:56px;height:56px;align-items:center;justify-content:center;margin-bottom:26px;border:1px solid #365b7e;border-radius:14px;background:#12304b;color:var(--accent)}
+.shutdown-card h1{font-size:30px;line-height:1.25;letter-spacing:-.8px;margin:12px 0 18px}.shutdown-card p{font-size:14px;line-height:1.8;color:var(--muted)}
+.shutdown-details{border-top:1px solid var(--line);margin-top:26px;padding-top:20px;display:grid;gap:10px}.shutdown-card .shutdown-restart{margin-top:20px}.shutdown-restart strong{color:var(--ink);font-weight:500}.shutdown-actions{display:flex;flex-wrap:wrap;gap:10px;margin-top:26px}
+@media(max-width:700px){.local-server-card{align-items:flex-start;flex-direction:column;gap:16px}.shutdown-page{padding:28px 16px}.shutdown-card{padding:26px}.shutdown-card h1{font-size:26px}.shutdown-actions .button{width:100%;justify-content:center}}

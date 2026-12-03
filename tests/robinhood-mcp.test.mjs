@@ -67,6 +67,28 @@ function fixture(options = {}) {
   return { client, calls, fetchImpl, now: () => currentTime, advance: ms => { currentTime += ms; }, async begin() { return new URL((await client.beginAuth()).authorizationUrl); }, async connect() { const url = await this.begin(); await client.completeAuth({ code: CODE, state: url.searchParams.get('state'), ...(options.metadata?.authorization_response_iss_parameter_supported ? { iss: BROKER } : {}) }); return url; } };
 }
 
+test('shutdown blocks new network dispatch without invalidating an already-dispatched order result', async () => {
+  let release, entered;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const f = fixture({ async toolHandler({ body }) {
+    entered(); await blocked;
+    return json({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { data: { order: { id: 'fixture-order', state: 'queued' } } } } });
+  } });
+  await f.connect();
+  const active = f.client.callTool('place_equity_order', order);
+  await started;
+  f.client.beginShutdown();
+  await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'LOCAL_SHUTDOWN', uncertain: false });
+  await assert.rejects(f.client.callTool('get_accounts'), { code: 'LOCAL_SHUTDOWN', uncertain: false });
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+  release();
+  assert.deepEqual(await active, { data: { order: { id: 'fixture-order', state: 'queued' } } });
+  await f.client.disconnect();
+  assert.equal(f.client.connected(), false);
+  assert.equal(f.client.exportState().tokens, null);
+});
+
 test('only loopback origins can own a callback', () => {
   for (const baseUrl of ['https://example.com', 'http://0.0.0.0:4179', 'http://127.0.0.1:4179/path', 'http://localhost:4179?redirect=x', 'http://user:secret@localhost:4179']) {
     assert.throws(() => new RobinhoodMCP({ baseUrl }), /loopback/);
@@ -374,7 +396,7 @@ test('explicit failure envelopes cannot be returned as successful tool results',
 });
 
 test('hosted OAuth requires a matching explicit server-configured canonical HTTPS origin', async () => {
-  const hosted = 'https://basket-app-demo.chatgpt.site';
+  const hosted = 'https://basket-studio-xander.nerdygeneral.chatgpt.site';
   assert.throws(() => new RobinhoodMCP({ baseUrl: hosted }), /loopback/);
   for (const options of [
     { baseUrl: hosted, trustedOrigin: 'https://other.chatgpt.site' },
@@ -669,7 +691,7 @@ test('registration requests identify the app type while omitted response fields 
   assert.equal(local.calls.find(call => call.url === REG).body.application_type, 'native');
   assert.equal(url.searchParams.get('response_type'), 'code');
   assert.equal(url.searchParams.get('scope'), 'internal');
-  const origin = 'https://basket-app-demo.chatgpt.site';
+  const origin = 'https://basket-studio-xander.nerdygeneral.chatgpt.site';
   const hosted = fixture({ baseUrl: origin, trustedOrigin: origin, registration: { application_type: 'web', grant_types: ['authorization_code'], response_types: ['code'], scope: 'internal optional-extra' } });
   const hostedUrl = await hosted.begin();
   assert.equal(hosted.calls.find(call => call.url === REG).body.application_type, 'web');
@@ -733,20 +755,255 @@ test('valid provider failures are consumed with safe codes and require a success
   assert.equal(failedSave.calls.some(call => call.url === TOKEN), false);
 });
 
-test('a failed connection names its cause by platform error code only, never by message', async () => {
-  const cases = [
-    [{ code: 'ENOTFOUND' }, /\(ENOTFOUND: this computer could not look up Robinhood's address/],
-    [{ code: 'SELF_SIGNED_CERT_IN_CHAIN' }, /\(SELF_SIGNED_CERT_IN_CHAIN: the secure connection could not be verified/],
-    [{ code: 'ECONNRESET' }, /\(ECONNRESET: the connection was blocked or dropped/],
-    [{ code: 'UND_ERR_SOMETHING_NEW' }, /Could not reach Robinhood \(UND_ERR_SOMETHING_NEW\)\./],
-    [{ code: `secret ${ACCESS}` }, /Could not reach Robinhood\. Check your connection/],
-    [undefined, /Could not reach Robinhood\. Check your connection/],
-  ];
-  for (const [cause, expected] of cases) {
-    const f = fixture({ intercept: () => { throw new TypeError(`fetch failed for ${ACCESS}`, { cause: cause && Object.assign(new Error(`detail ${REFRESH}`), cause) }); } });
-    const error = await f.client.beginAuth().catch(error => error);
-    assert.equal(error.code, 'NETWORK');
-    assert.match(error.message, expected);
-    assert.equal(error.message.includes(ACCESS) || error.message.includes(REFRESH), false);
+test('SSE priming events and every standard line ending work across byte boundaries without waiting for stream close', async () => {
+  for (const ending of ['\n', '\r', '\r\n']) {
+    let canceled = false;
+    const f = fixture({ toolHandler({ body }) {
+      const result = { jsonrpc: '2.0', id: body.id, result: { structuredContent: { data: { label: 'fixture €' } } } };
+      const text = `id: primer${ending}data:${ending}${ending}: keepalive${ending}${ending}data: ${JSON.stringify(result)}${ending}${ending}`;
+      const bytes = new TextEncoder().encode(text);
+      return new Response(new ReadableStream({
+        start(controller) { for (const byte of bytes) controller.enqueue(new Uint8Array([byte])); },
+        cancel() { canceled = true; },
+      }), { headers: { 'Content-Type': 'text/event-stream' } });
+    } });
+    await f.connect();
+    assert.deepEqual(await f.client.callTool('get_accounts'), { data: { label: 'fixture €' } });
+    assert.equal(canceled, true);
   }
+});
+
+test('server pings during initialization receive a bounded authenticated reply using the new response session', async () => {
+  const replies = [];
+  const f = fixture({ intercept({ body, headers }) {
+    if (body?.id === 'initial-ping' && Object.hasOwn(body, 'result')) {
+      replies.push(body);
+      assert.equal(headers.get('Authorization'), `Bearer ${ACCESS}`);
+      assert.equal(headers.get('MCP-Protocol-Version'), '2025-03-26');
+      assert.equal(headers.get('Mcp-Session-Id'), 'fixture-session-id');
+      return new Response(null, { status: 202 });
+    }
+    if (body?.method === 'initialize' && headers.has('Authorization')) {
+      const ping = { jsonrpc: '2.0', id: 'initial-ping', method: 'ping' };
+      const initialized = { jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: { tools: {} } } };
+      return new Response(`data: ${JSON.stringify(ping)}\n\ndata: ${JSON.stringify(initialized)}\n\n`, { headers: { 'Content-Type': 'text/event-stream', 'Mcp-Session-Id': 'fixture-session-id' } });
+    }
+  } });
+  await f.connect();
+  assert.equal(f.client.connected(), true);
+  assert.deepEqual(replies, [{ jsonrpc: '2.0', id: 'initial-ping', result: {} }]);
+});
+
+test('unsupported server capabilities receive method-not-found without invoking client tools or exposing arguments', async () => {
+  let reply;
+  const f = fixture({ intercept({ body, headers }) {
+    if (body?.id === 'unsupported-capability' && body.error) {
+      reply = body;
+      assert.equal(headers.get('Mcp-Session-Id'), 'fixture-session-id');
+      return new Response(null, { status: 202 });
+    }
+  }, toolHandler({ body }) {
+    const request = { jsonrpc: '2.0', id: 'unsupported-capability', method: 'sampling/createMessage', params: { messages: ['not executed or echoed'] } };
+    return new Response(`data: ${JSON.stringify(request)}\n\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { data: {} } } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  } });
+  await f.connect();
+  await f.client.callTool('get_accounts');
+  assert.deepEqual(reply, { jsonrpc: '2.0', id: 'unsupported-capability', error: { code: -32601, message: 'Method not found' } });
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+});
+
+test('protocol replies are capped per response and a dispatched write is never replayed', async () => {
+  let replies = 0;
+  const f = fixture({ intercept({ body }) {
+    if (typeof body?.id === 'string' && body.id.startsWith('ping-') && Object.hasOwn(body, 'result')) { replies += 1; return new Response(null, { status: 202 }); }
+  }, toolHandler() {
+    return new Response(Array.from({ length: 17 }, (_, n) => `data: ${JSON.stringify({ jsonrpc: '2.0', id: `ping-${n}`, method: 'ping' })}\n\n`).join(''), { headers: { 'Content-Type': 'text/event-stream' } });
+  } });
+  await f.connect();
+  await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'RESPONSE_TOO_LARGE', uncertain: true });
+  assert.equal(replies, 16);
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+});
+
+test('shutdown permits only protocol replies needed to finish the already-dispatched order', async () => {
+  let f, replies = 0;
+  f = fixture({ intercept({ body }) {
+    if (body?.id === 'draining-ping' && Object.hasOwn(body, 'result')) { replies += 1; return new Response(null, { status: 202 }); }
+  }, toolHandler({ body }) {
+    f.client.beginShutdown();
+    return new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 'draining-ping', method: 'ping' })}\n\ndata: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { data: { order: { id: 'fixture-accepted', state: 'queued' } } } } })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  } });
+  await f.connect();
+  assert.equal((await f.client.callTool('place_equity_order', order)).data.order.id, 'fixture-accepted');
+  assert.equal(replies, 1);
+  await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'LOCAL_SHUTDOWN', uncertain: false });
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+});
+
+test('a protocol reply uses the original deadline instead of extending a dispatched order indefinitely', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let release, entered, replyEntered;
+  const gate = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  const replyStarted = new Promise(resolve => { replyEntered = resolve; });
+  const f = fixture({ intercept({ body, init }) {
+    if (body?.id === 'deadline-ping' && Object.hasOwn(body, 'result')) {
+      replyEntered();
+      return new Promise((_, reject) => init.signal.addEventListener('abort', () => reject(new DOMException('fixture abort', 'AbortError')), { once: true }));
+    }
+  }, async toolHandler() {
+    entered(); await gate;
+    return new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 'deadline-ping', method: 'ping' })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+  } });
+  await f.connect();
+  const pending = f.client.callTool('place_equity_order', order);
+  const rejected = assert.rejects(pending, { code: 'TIMEOUT', uncertain: true });
+  await started;
+  t.mock.timers.tick(20_000);
+  release(); await replyStarted;
+  t.mock.timers.tick(5_000);
+  await rejected;
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+});
+
+test('failed protocol authentication cannot mark an already-dispatched order as definitely unsent', async () => {
+  for (const write of [true, false]) {
+    const f = fixture({ intercept({ body }) {
+      if (body?.id === 'rejected-ping' && Object.hasOwn(body, 'result')) return new Response(null, { status: 401 });
+    }, toolHandler() {
+      return new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: 'rejected-ping', method: 'ping' })}\n\n`, { headers: { 'Content-Type': 'text/event-stream' } });
+    } });
+    await f.connect();
+    await assert.rejects(f.client.callTool(write ? 'place_equity_order' : 'get_accounts', write ? order : {}), { code: 'AUTH_REQUIRED', uncertain: write });
+    assert.equal(f.client.connected(), false);
+    assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+  }
+});
+
+test('refresh failures that clear credentials report an explicit authorization failure without sending a trade', async () => {
+  for (const status of [400, 401, 503]) {
+    const f = fixture({ tokenHandler({ tokenCount }) {
+      return tokenCount === 1 ? json({ access_token: ACCESS, refresh_token: REFRESH, token_type: 'Bearer', expires_in: 3600 }) : json({ error: 'invalid_grant' }, status);
+    } });
+    await f.connect(); f.advance(3_590_000);
+    await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'AUTH_REQUIRED', status, uncertain: false });
+    assert.equal(f.client.exportState().tokens, null);
+    assert.equal(f.calls.filter(call => call.url === TOKEN).length, 2);
+    assert.equal(f.calls.some(call => call.body?.method === 'tools/call'), false);
+  }
+  const generic = fixture({ toolHandler: () => json({ error: 'ordinary input error' }, 400) });
+  await generic.connect();
+  await assert.rejects(generic.client.callTool('get_accounts'), { code: 'BROKER_HTTP', status: 400 });
+  assert.equal(generic.client.connected(), true, 'an unrelated tool HTTP400 is not reclassified as revoked authorization');
+});
+
+test('pre-dispatch state checkpoint failure is not mislabeled as an unknown order outcome', async () => {
+  let rejectSave = false;
+  const f = fixture({ onStateChange: async () => { if (rejectSave) throw new Error('fixture storage unavailable'); } });
+  await f.connect(); rejectSave = true;
+  await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'STATE_PERSISTENCE_FAILED', uncertain: false });
+  assert.equal(f.calls.some(call => call.body?.method === 'tools/call'), false);
+});
+
+test('transient MCP setup after successful OAuth preserves the grant and resumes only on the next account read', async () => {
+  for (const status of [404, 429, 503, 'network']) {
+    let failed = false, saved;
+    const f = fixture({ onStateChange: async state => { saved = structuredClone(state); }, intercept({ body }) {
+      if (body?.method === 'tools/list' && !failed) {
+        failed = true;
+        if (status === 'network') throw new Error('fixture network unavailable');
+        return new Response(null, { status });
+      }
+    } });
+    await f.connect();
+    assert.equal(f.client.connected(), false);
+    assert.ok(saved.tokens);
+    assert.equal(saved.auth, null);
+    assert.equal(saved.ready, false);
+    assert.equal(saved.session, null);
+    assert.deepEqual(saved.tools, []);
+    assert.equal(f.calls.filter(call => call.body?.method === 'initialize' && call.headers.has('Authorization')).length, 1);
+    const restored = fixture({ initialState: saved });
+    assert.equal(await restored.client.prepareForRequest(), true);
+    assert.deepEqual(await restored.client.callTool('get_accounts'), { data: { accounts: [] } });
+    assert.equal(restored.calls.some(call => call.url === TOKEN || call.url === REG), false);
+    assert.equal(restored.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+  }
+});
+
+test('token exchange rejection and permanent MCP initialization failures still fail closed', async () => {
+  for (const scenario of ['token', 'authorization', 'schema', 'empty-session']) {
+    const f = fixture({ intercept({ url, body, headers }) {
+      if (scenario === 'token' && url === TOKEN) return new Response(null, { status: 503 });
+      if (body?.method === 'tools/list' && scenario === 'authorization') return new Response(null, { status: 401 });
+      if (body?.method === 'tools/list' && scenario === 'schema') return json({ jsonrpc: '2.0', id: body.id, result: { tools: 'invalid' } });
+      if (body?.method === 'initialize' && headers.has('Authorization') && scenario === 'empty-session') return json({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: '2025-03-26', capabilities: {} } }, 200, { 'Mcp-Session-Id': '' });
+    } });
+    await assert.rejects(f.connect());
+    assert.equal(f.client.exportState().tokens, null, scenario);
+    assert.equal(f.client.connected(), false);
+    assert.equal(f.calls.some(call => call.body?.method === 'tools/call'), false);
+  }
+});
+
+test('conflicting JSON-RPC replies do not become successful writes', async () => {
+  for (const shape of ['duplicate', 'both']) {
+    const f = fixture({ toolHandler: ({ body }) => {
+      const success = { jsonrpc: '2.0', id: body.id, result: { structuredContent: { data: { order: { state: 'queued' } } } } };
+      const err = { code: -32603, message: 'fixture failure' };
+      return json(shape === 'duplicate' ? [success, { jsonrpc: '2.0', id: body.id, error: err }] : { ...success, error: err });
+    } });
+    await f.connect();
+    await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'INVALID_RESPONSE', uncertain: true });
+    assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+  }
+});
+
+test('an SSE event truncated before its blank line is an uncertain write', async () => {
+  for (const ending of ['', '\n', '\r\n']) {
+    const f = fixture({ toolHandler: ({ body }) => new Response(`data: ${JSON.stringify({ jsonrpc: '2.0', id: body.id, result: { structuredContent: { data: { order: { state: 'queued' } } } } })}${ending}`, { headers: { 'Content-Type': 'text/event-stream' } }) });
+    await f.connect();
+    await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'INVALID_RESPONSE', uncertain: true });
+    assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+  }
+});
+
+test('later machine-readable failure blocks cannot be ignored after a successful result', async () => {
+  for (const structured of [false, true]) {
+    const f = fixture({ toolHandler: ({ body }) => {
+      const success = { data: { order: { state: 'queued' } } };
+      const failure = { success: false, error: `fixture error ${ACCESS}` };
+      const result = { ...(structured ? { structuredContent: success } : {}), content: [success, failure].map(value => ({ type: 'text', text: JSON.stringify(value) })) };
+      return json({ jsonrpc: '2.0', id: body.id, result });
+    } });
+    await f.connect();
+    const error = await f.client.callTool('place_equity_order', order).catch(error => error);
+    assert.equal(error.code, 'BROKER_TOOL_ERROR'); assert.equal(error.uncertain, true);
+    assert.ok(!JSON.stringify(error.details).includes(ACCESS));
+    assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+  }
+});
+
+test('conflicting unstructured machine-readable results are refused', async () => {
+  const f = fixture({ toolHandler: ({ body }) => json({ jsonrpc: '2.0', id: body.id, result: { content: [1, 2].map(id => ({ type: 'text', text: JSON.stringify({ data: { order: { id } } }) })) } }) });
+  await f.connect();
+  await assert.rejects(f.client.callTool('place_equity_order', order), { code: 'INVALID_RESPONSE', uncertain: true });
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 1);
+});
+
+test('sign-in transport failures identify discovery and allowlisted TLS cause without raw messages', async()=>{
+ const f=fixture({intercept(){throw new TypeError('secret message',{cause:Object.assign(new Error('private token value'),{code:'UNABLE_TO_VERIFY_LEAF_SIGNATURE'})});}});
+ await assert.rejects(f.client.beginAuth(),e=>{assert.equal(e.code,'NETWORK');assert.equal(e.uncertain,false);assert.match(e.message,/connection discovery failed: certificate chain not trusted/);assert.doesNotMatch(e.message,/secret|private token/);return true;});assert.equal(f.calls.length,1);
+});
+test('registration transport failures identify registration rather than callback',async()=>{
+ const f=fixture({intercept({url}){if(url===REG)throw new TypeError('private data',{cause:new AggregateError([Object.assign(new Error('hidden'),{code:'ECONNRESET'})])});}});
+ await assert.rejects(f.client.beginAuth(),e=>{assert.equal(e.code,'NETWORK');assert.match(e.message,/client registration failed: connection reset/);assert.doesNotMatch(e.message,/private data|hidden/);return true;});
+});
+test('connection probe uses only public unauthenticated endpoints and fixed output',async()=>{
+ const {checkConnection}=await import('../local/diagnose-connection.mjs');const calls=[];
+ const rows=await checkConnection(async(url,init)=>{calls.push({url,init});if(url===BROKER)return new Response(null,{status:401,headers:{'WWW-Authenticate':'secret-looking-value'}});throw new TypeError('secret failure',{cause:Object.assign(new Error('secret'),{code:'ENOTFOUND'})});});
+ assert.deepEqual(calls.map(c=>c.url),[BROKER,RESOURCE]);assert.equal(JSON.parse(calls[0].init.body).method,'initialize');assert.ok(calls.every(c=>!new Headers(c.init.headers).has('authorization')&&c.init.redirect==='manual'));assert.match(rows[0],/HTTP 401/);assert.match(rows[1],/DNS lookup failed/);assert.doesNotMatch(rows.join(' '),/secret/);
+});
+test('network diagnostics refuse arbitrary codes and cycles',async()=>{
+ const {networkReason}=await import('../local/network-diagnostics.mjs');assert.equal(networkReason({code:'token-value',message:'private error'}),'unclassified transport failure');const cyclic={};cyclic.cause=cyclic;assert.equal(networkReason(cyclic),'unclassified transport failure');
 });
