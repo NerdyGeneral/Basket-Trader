@@ -7,3 +7,5 @@ local/data/
 .runtime-cache/
 public/downloads/
 *.zip
+__pycache__/
+*.tsbuildinfo

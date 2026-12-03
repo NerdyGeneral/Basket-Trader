@@ -15,7 +15,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = [
-    'README.md', 'docs/connection-audit-2026-11-10.md', 'start-windows.cmd',
+    'README.md', 'start-windows.cmd',
     'run-local.sh', 'local/server.mjs', 'local/broker-service.mjs',
     'local/robinhood-mcp.mjs', 'local/connection-session.mjs',
     'lib/oauth-callback.mjs', 'lib/basket-engine.ts', 'lib/performance-service.mjs',
@@ -30,7 +30,7 @@ SOURCE_FILES = [
     'lib/performance-demo.ts', 'lib/tracked-baskets.mjs', 'lib/tracked-demo.ts',
     'lib/portfolio-analytics.mjs', 'lib/analytics-demo.ts', 'lib/analytics-types.ts',
     'lib/connection-refresh.mjs', 'lib/oauth-callback.mjs',
-    'local/connection-session.mjs', 'docs/connection-audit-2026-11-10.md',
+    'local/connection-session.mjs',
     'components/brand-mark.tsx', 'components/performance-panel.tsx',
     'components/performance.css', 'components/tracked-baskets-panel.tsx',
     'components/tracked-baskets.css', 'components/portfolio-analytics-panel.tsx',
