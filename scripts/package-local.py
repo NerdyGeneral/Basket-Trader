@@ -15,22 +15,31 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME_FILES = [
-    'README.md', 'docs/connection-audit-2026-11-10.md', 'start-windows.cmd',
-    'run-local.sh', 'local/server.mjs', 'local/broker-service.mjs',
+    'local/network-diagnostics.mjs', 'local/diagnose-connection.mjs', 'diagnose-windows.cmd', 'docs/connection-audit-2026-11-24b.md',
+    'README.md', 'docs/connection-audit-2026-11-10.md',
+    'docs/connection-audit-2026-11-11.md', 'docs/connection-audit-2026-11-24.md', 'docs/qa/connection-message.jpg', 'start-windows.cmd',
+    'run-local.sh', 'stop-windows.cmd', 'stop-local.sh',
+    'local/server.mjs', 'local/broker-service.mjs', 'local/shutdown.mjs',
+    'local/stop.mjs', 'local/legacy-windows-stop.mjs',
     'local/robinhood-mcp.mjs', 'local/connection-session.mjs',
     'lib/oauth-callback.mjs', 'lib/basket-engine.ts', 'lib/performance-service.mjs',
     'lib/tracked-baskets.mjs', 'lib/portfolio-analytics.mjs', 'lib/app-version.mjs',
 ]
 SOURCE_FILES = [
+    'local/network-diagnostics.mjs', 'local/diagnose-connection.mjs', 'diagnose-windows.cmd', 'docs/connection-audit-2026-11-24b.md',
     'package-lock.json', 'tsconfig.json', 'vite.local.config.ts', 'postcss.config.mjs',
     'local/index.html', 'local/main.tsx', 'app/page.tsx', 'app/globals.css',
     'public/favicon.svg', 'lib/basket-engine.ts', 'local/server.mjs',
     'local/broker-service.mjs', 'local/robinhood-mcp.mjs', 'README.md',
-    'start-windows.cmd', 'run-local.sh', 'lib/performance-service.mjs',
+    'start-windows.cmd', 'run-local.sh', 'stop-windows.cmd', 'stop-local.sh',
+    'local/shutdown.mjs', 'local/stop.mjs', 'local/legacy-windows-stop.mjs',
+    'lib/local-shutdown.mjs', 'components/local-shutdown-screen.tsx',
+    'lib/performance-service.mjs',
     'lib/performance-demo.ts', 'lib/tracked-baskets.mjs', 'lib/tracked-demo.ts',
     'lib/portfolio-analytics.mjs', 'lib/analytics-demo.ts', 'lib/analytics-types.ts',
     'lib/connection-refresh.mjs', 'lib/oauth-callback.mjs',
     'local/connection-session.mjs', 'docs/connection-audit-2026-11-10.md',
+    'docs/connection-audit-2026-11-11.md', 'docs/connection-audit-2026-11-24.md', 'docs/qa/connection-message.jpg',
     'components/brand-mark.tsx', 'components/performance-panel.tsx',
     'components/performance.css', 'components/tracked-baskets-panel.tsx',
     'components/tracked-baskets.css', 'components/portfolio-analytics-panel.tsx',
@@ -42,6 +51,7 @@ LOCAL_TESTS = {
     'local-server.test.mjs', 'performance-service.test.mjs',
     'portfolio-analytics.test.mjs', 'connection-refresh.test.mjs',
     'oauth-callback.test.mjs', 'local-connection.test.mjs',
+    'local-shutdown.test.mjs', 'local-stop.test.mjs', 'local-shutdown-client.test.mjs',
 }
 
 
@@ -150,7 +160,10 @@ def package(destination, runtime=None):
                      + '1. Extract the entire ZIP into a folder you control.\n'
                      '2. On Windows, double-click start-windows.cmd.\n'
                      '   On macOS/Linux, use the cross-platform ZIP and run sh run-local.sh.\n'
-                     '3. Keep the terminal window open while using Basket Studio.\n\n'
+                     '3. Keep the terminal window open while using Basket Studio.\n'
+                     '4. When finished, choose Shut down local app in the app sidebar,\n'
+                     '   or double-click stop-windows.cmd. Wait for confirmation.\n'
+                     '   On macOS/Linux, run sh stop-local.sh.\n\n'
                      'The app opens at http://127.0.0.1:4179.\n'
                      + ('The Node.js runtime is included. No Node installation or npm setup is needed.\n'
                         if runtime else
@@ -158,8 +171,21 @@ def package(destination, runtime=None):
                         'Use Basket-Studio-Windows.zip for a bundled Windows runtime.\n')
                      + '\nYour local records are stored in local/data/order-journal.json.\n'
                      'Preserve that file when upgrading. Local and hosted records do not sync.\n'
-                     'Closing the terminal clears sign-in tokens; reconnect after restarting.\n'
-                     'See README.md for connection details and remaining verification limits.\n')
+                     'You can also type q and press Enter in the server window, or press Ctrl+C.\n'
+                     'Shutdown clears sign-in tokens; reconnect after restarting.\n'
+                     'Closing a browser tab alone does not stop the local server.\n'
+                     'Orders already sent to Robinhood are not cancelled by shutdown.\n\n'
+                     'UPGRADING FROM AN OLDER RELEASE\n'
+                     'Extract this update into a new folder. Run its stop-windows.cmd first.\n'
+                     'It can force-stop the verified older Basket Studio process if its\n'
+                     'normal shutdown is stuck. This is not a graceful record save.\n'
+                     'Wait for the port-closed confirmation before copying your journal\n'
+                     'into the new local/data/ folder and running start-windows.cmd.\n'
+                     'If it cannot verify the old process, it refuses to stop anything.\n'
+                     'See README.md and docs/connection-audit-2026-11-24.md for fixes and limits.\n'
+                     'The terminal reports OAuth stages without credentials. Keep it open.\n'
+                     'If sign-in fails, run diagnose-windows.cmd and share connection-diagnostics.txt.\n'
+                     'Start in demo mode; no live authorization or trade was tested.\n')
             archive.writestr('Basket-Studio/START-HERE.txt', start)
             version_match = re.search(r"\bAPP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", (ROOT / 'lib/app-version.mjs').read_text(encoding='utf-8'))
             if version_match is None:
@@ -169,6 +195,7 @@ def package(destination, runtime=None):
                 'application_version': version_match.group(1),
                 'edition': 'windows-x64-portable' if runtime else 'cross-platform',
                 'runtime': runtime_metadata,
+                'runtime_files': {name: digest((ROOT / name).read_bytes()) for name in RUNTIME_FILES},
                 'web_assets': {file.relative_to(web).as_posix(): digest(file.read_bytes()) for file in built_files},
                 'source_files': {name: digest((ROOT / name).read_bytes()) for name in source_files},
             }

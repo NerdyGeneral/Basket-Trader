@@ -11,6 +11,7 @@ function fixture() {
   let ready = true, tokens = { expiresAt: now() + 3600_000, refreshToken: 'fixture-refresh' }, prepareCount = 0, placed = 0, connectionCalls = 0;
   const journal = [];
   const mcp = {
+    beginShutdown() {},
     connected: () => ready && !!tokens,
     exportState: () => ({ tokens, auth: null }),
     async beginAuth() { connectionCalls += 1; ready = false; tokens = null; return { authorizationUrl: 'https://robinhood.com/oauth?fixture=local' }; },
@@ -78,4 +79,57 @@ test('local connection changes cannot interleave with an active account request'
   release(); await request;
   await f.connection.run('connect');
   assert.equal(f.connectionCalls(), 1);
+});
+
+test('local shutdown freezes callbacks and new actions while draining the admitted operation', async () => {
+  const f = fixture();
+  let release, entered;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  f.service.accounts = async () => { entered(); await blocked; return ['completed']; };
+  const active = f.connection.run('accounts');
+  await started;
+  f.connection.beginShutdown();
+  let drained = false;
+  const draining = f.connection.drain().then(() => { drained = true; });
+  for (const action of ['accounts', 'connect', 'disconnect', 'callback', 'editBaskets', 'submit']) {
+    await assert.rejects(f.connection.run(action), { code: 'LOCAL_SHUTDOWN', status: 503 });
+  }
+  assert.equal(drained, false);
+  release();
+  assert.deepEqual(await active, ['completed']);
+  await draining;
+  assert.equal(drained, true);
+  assert.equal(f.connectionCalls(), 0, 'shutdown does not invalidate a dispatched result by disconnecting early');
+});
+
+test('a matching OAuth callback waits for a finishing local edit instead of being lost', async () => {
+  const f = fixture();
+  let release, entered, completed = 0;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  f.mcp.exportState = () => ({ tokens: null, auth: { state: 'fixture-state', expiresAt: 1_800_000_060_000 } });
+  f.mcp.completeAuth = async input => { assert.equal(input.state, 'fixture-state'); completed++; };
+  f.service.editBaskets = async () => { entered(); await blocked; return {}; };
+  const edit = f.connection.run('editBaskets'); await started;
+  const callback = f.connection.run('callback', { state: 'fixture-state', code: 'fixture-code' });
+  await assert.rejects(f.connection.run('callback', { state: 'wrong' }), { code: 'CONNECTION_BUSY' });
+  await assert.rejects(f.connection.run('callback', { state: 'fixture-state' }), { code: 'CONNECTION_BUSY' });
+  assert.equal(completed, 0);
+  release(); await edit; await callback;
+  assert.equal(completed, 1);
+});
+
+test('shutdown during a queued OAuth callback does not exchange the code', async () => {
+  const f = fixture(); let release, entered, completed = 0;
+  const blocked = new Promise(resolve => { release = resolve; });
+  const started = new Promise(resolve => { entered = resolve; });
+  f.mcp.exportState = () => ({ tokens: null, auth: { state: 'fixture-state', expiresAt: 1_800_000_060_000 } });
+  f.mcp.completeAuth = async () => { completed++; };
+  f.service.editBaskets = async () => { entered(); await blocked; return {}; };
+  const edit = f.connection.run('editBaskets'); await started;
+  const callback = f.connection.run('callback', { state: 'fixture-state', code: 'fixture-code' });
+  const rejected = assert.rejects(callback, { code: 'LOCAL_SHUTDOWN' });
+  f.connection.beginShutdown(); release(); await edit; await rejected;
+  assert.equal(completed, 0);
 });

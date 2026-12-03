@@ -1,5 +1,6 @@
 @echo off
 setlocal
+title Basket Studio - Local server
 cd /d "%~dp0"
 if not exist "local\server.mjs" (
   echo Extract the entire Basket Studio ZIP before starting the app.
@@ -30,5 +31,14 @@ if errorlevel 1 (
   pause
   exit /b 1
 )
+rem Add Windows-trusted roots without disabling TLS validation.
+set "NODE_USE_SYSTEM_CA=1"
+set "NODE_TLS_REJECT_UNAUTHORIZED=1"
 "%BASKET_NODE%" --experimental-strip-types local/server.mjs --open
-pause
+set "BASKET_START_RESULT=%ERRORLEVEL%"
+if not "%BASKET_START_RESULT%"=="0" (
+  echo.
+  echo If an older copy is still running, use stop-windows.cmd before starting again.
+  pause
+)
+exit /b %BASKET_START_RESULT%

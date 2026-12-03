@@ -1,3 +1,11 @@
+# Connection maintenance release 2026.11.24.2
+
+If connection fails, run `diagnose-windows.cmd`. The Windows launcher uses the Windows CA store without disabling TLS validation. See `docs/connection-audit-2026-11-24b.md` for scope and limitations.
+
+# Maintenance release 2026.11.24.1 — November 24, 2026
+
+This package updates the recovered November 11 Windows build, not a replacement app. See [the maintenance audit](docs/connection-audit-2026-11-24.md). Stop the old app, extract into a separate folder, back up and copy `local/data/order-journal.json` if present, then start the new launcher. The callback is unchanged: `http://127.0.0.1:4179/oauth/callback`. The console now prints fixed, non-sensitive sign-in stage diagnostics. Use demo mode or verify account reads first; live authorization and execution are not qualified by this release. Historical test totals below describe earlier releases, not the latest downloadable archive.
+
 # Basket Studio
 
 A personal app for tracking stock and ETF baskets, allocating a chosen amount of buying power, reviewing the resulting trades, and submitting them as one batch.
@@ -17,6 +25,7 @@ This download does not include personal allocations, brokerage credentials, or o
 - A dark navy and blue interface with a CRT-inspired logo, account and basket value charts, holding-level gains and losses, stock-price charts, return estimates, benchmark comparisons, and combined stock exposure.
 - An official Robinhood OAuth integration for account selection, balances, broker reviews, and orders after successful authorization. Its current verification limits are described below.
 - A downloadable local app with the same interface and Robinhood's official Trading MCP connection.
+- Local shutdown from the app, a separate Windows stop file, or the terminal, with a port-closed check and saved-record preservation.
 - Cash-only budgeting by default, with an explicit choice to include available margin.
 - One review and confirmation for a basket of individual market orders.
 - Per-order outcomes, a durable order journal, status refresh, and duplicate-submission protection across page reloads and concurrent tabs.
@@ -27,8 +36,27 @@ This download does not include personal allocations, brokerage credentials, or o
 
 Robinhood's [external-agent onboarding guide](https://robinhood.com/us/en/support/articles/onboarding-an-external-agent/) lists supported platforms and localhost, and directs users of other platforms to contact support. Support for this custom hosted Site remains unconfirmed. The local edition uses a documented localhost connection pattern, but the account owner's completed local sign-in has also not been verified. Automated OAuth, account, and order tests use fixtures and cannot establish provider approval or account eligibility.
 
+The [November 10 code and documentation audit](docs/connection-audit-2026-11-10.md) records the confirmed defects, corrections, provider metadata, and remaining verification gaps. Later evidence from the account owner identifies the hosted failure: Robinhood returned `Mismatching Redirect URI: https://basket-studio-xander.nerdygeneral.chatgpt.site/oauth/callback` after MFA. That is a provider redirect-validation rejection before the callback reaches this app. The app's registration and authorization requests use the same exact callback, but the provider-side registration or approval needed for this hosted callback remains unconfirmed. Opening a new tab or refreshing verification does not repair that rejection. There is no evidence from this error alone that ChatGPT Sites domains are categorically blocked.
 
 The app includes corrections for OAuth discovery, exact issuer and callback validation, stale connection displays, local session recovery, and quote validation. The current transport implements the 2025 MCP protocol family, and Robinhood-side trade approvals are not yet represented as a distinct pending-approval workflow.
+
+Release **2026.11.11.3** includes a [follow-up connection audit](docs/connection-audit-2026-11-11.md) and fixes for valid streaming frames, server pings, authorization status after a failed token renewal, disappearing callback messages, and unnecessary re-sign-in after a temporary MCP setup failure. These corrections do not establish that Robinhood accepts the previously rejected hosted callback. Completed owner sign-in and live account reads remain unverified.
+
+## Use the hosted Site
+
+1. Open <https://basket-studio-xander.nerdygeneral.chatgpt.site> and sign in to the private workspace if requested.
+2. Use the clearly labeled demo to explore baskets and charts. To attempt live access, choose **Connect Robinhood**, then **Open Robinhood in a new tab**. The first click prepares the request; the second opens Robinhood directly while keeping Basket Studio open. Your brokerage password is never entered into Basket Studio.
+3. After authorization succeeds, select the account whose balance you want to use. An account without trading permission can still be available for balance viewing.
+4. Successful reads show **buying power**, **cash-only buying power**, **cash balance**, and **account value**, with the time retrieved. Choose **Refresh** for another current read.
+5. Open **My baskets**, create or import an allocation, link it to the selected account, and assign existing shares or prepare a purchase. Trading requires an active account that Robinhood marks as available for this connection, followed by your explicit review confirmation.
+
+Buying power is the broker's available trading amount. Cash-only buying power excludes available margin. Cash balance and total account value are separate informational figures and are not used as substitutes for buying power. Missing values show **Unavailable**. A quote or holdings failure does not hide a successful balance read. Balances are retrieved on account selection and refresh; this app does not claim streaming updates.
+
+The hosted connection is independent of a Robinhood connector authorized in ChatGPT. It requests its own provider consent and does not copy ChatGPT credentials. The Site remains private to its existing owner.
+
+After updating the app, reload the Site and open **Connection**. Choose **Connect Robinhood** for a first connection, or **Sign in again** to restart a pending, expired, or already authorized connection. The restart action is visible in the main connection controls, alongside a separate status refresh. It creates a fresh authorization request and replaces the previous link; continue with the newest Robinhood tab. Old account and balance displays are cleared until you connect and choose an account again. Saved baskets and order history remain available. A previously opened authorization page keeps its old request parameters and cannot pick up a connection fix.
+
+For a clean connection test, open the published Site directly in an ordinary browser tab before connecting. Embedded pages can have additional browser restrictions, and a newly opened tab may inherit its parent's sandbox. The app uses an explicit new-tab link with `noopener noreferrer`; it does not change browser security settings or assume that a new tab fixes provider authorization. After consent, Robinhood returns to Basket Studio in that new tab. The original tab can use **Refresh connection status** to read the completed authorization without creating another request.
 
 ## Tracked baskets and ownership
 
@@ -92,12 +120,33 @@ Combined stock exposure shows each reported stock position once, its basket assi
 4. Try the clearly labeled demo first, or choose **Connect Robinhood**.
 5. Choose **Open Robinhood in a new tab** and complete sign-in on Robinhood's own page. The app never asks for your Robinhood password.
 6. Select the account you intend to use. Only an active account accessible to this connection can submit orders.
+7. When finished, choose **Shut down local app** at the bottom of the sidebar or under **Connection**, then **Shut down app**. Wait for the stopped screen. Closing a browser tab by itself does not stop the server.
 
 The Windows download includes the official Node.js runtime in `runtime/`. You do **not** need to install Node.js, run npm, or use administrator access. Node still runs the app's local server internally. The launcher uses the included runtime before looking for an installed Node. Its official version, download source, license, and verified SHA-256 checksums are included in that folder.
 
 The smaller **Basket-Studio.zip** is a cross-platform package without an included runtime. It requires **Node.js 22.13 or newer** from <https://nodejs.org>. On macOS/Linux, run `sh run-local.sh` from the extracted folder. On Windows, use `start-windows.cmd`. The server listens only on your computer's loopback interface. It is not a LAN service.
 
-When replacing an older copy, close its terminal before starting the new one. Preserve your old `local/data/order-journal.json` if you want to keep recorded local baskets and history, and copy it into the new folder before starting. Do not copy old `local/web` or `runtime` folders over a new download. Hosted and local data do not automatically sync.
+### Stop the local server
+
+Release **2026.11.11.2** provides three ways to stop the local app:
+
+- **In the app:** choose **Shut down local app**, then confirm. The screen changes to shutting down and checks that the server is no longer reachable before showing completion. This control is available without a Robinhood connection; it is not shown on the hosted Site.
+- **On Windows:** double-click **stop-windows.cmd** in the extracted app folder. This works from a separate window even when the original terminal is unresponsive. It verifies the local Basket Studio instance, requests shutdown, and confirms that port 4179 has stopped accepting connections. The stop window waits for a key so you can read the result; that waiting window is not a running server.
+- **In the running server window:** type **q** and press **Enter**, or press **Ctrl+C**. On macOS/Linux, a separate terminal can run **sh stop-local.sh**.
+
+Normal shutdown blocks new work and stops any remaining unsent orders in a batch. It lets the current broker request settle, saves the order journal, clears in-memory sign-in data, closes open local connections, and exits. An active request can take up to 35 seconds to finish. If the deadline is reached, the process exits with an error and retains the last durable journal; verify any uncertain trade in Robinhood Activity after restarting. Shutdown does not cancel or reverse orders already submitted to Robinhood.
+
+The previous signal handler only disconnected the broker and called `server.close()`. It did not wait for the journal or close active sockets, so a pending request could keep the process alive after Ctrl+C. The old launcher also paused even after a successful exit. The new launcher closes on a clean stop and leaves an error message visible on failure. These defects explain how the reported symptoms can occur; the exact state of the user's earlier process was not available for inspection.
+
+### Upgrade while the older server is stuck
+
+1. Extract the new **Basket-Studio-Windows.zip** into a **new folder**.
+2. Run the new folder's **stop-windows.cmd** before launching the update. For the known older **2026.11.11.1** release, which has no shutdown endpoint, the utility checks the authenticated app status, the port-owning process, the Node executable, the server command, and the app files before force-stopping that single verified process. It checks process identity and port ownership again immediately before stopping it. It never stops all Node processes or asks for administrator access.
+3. Wait for **port 4179 is closed**. If the old process cannot be identified safely, the utility refuses to terminate it and displays an error. Relative server commands launched through an unrelated system Node installation cannot always be identified safely.
+4. Preserve the old `local/data/order-journal.json` and copy it into the new folder's `local/data/` before starting. Create that directory if necessary. This keeps the recorded local baskets and history. The legacy force-stop preserves existing files but cannot guarantee completion of an in-progress save. Check Robinhood Activity for any order that was being submitted.
+5. Double-click the new **start-windows.cmd** and reload the browser. The sidebar should show **Local app · 2026.11.24.1**. Reconnect Robinhood as needed.
+
+Do not copy old `local/web` or `runtime` folders over a new download. Hosted and local data do not automatically sync. These Windows launchers and process-validation logic were reviewed and fixture-tested; native Windows execution was not available in the development environment.
 
 ## Robinhood account requirement
 
@@ -166,6 +215,10 @@ The server records each order reference before dispatch. Duplicate submissions o
 ## Verification
 
 Tests cover exact cent allocation, minimum-sized orders, eight-decimal ownership attribution, six-decimal order rounding, overlapping baskets and Unassigned holdings, pending sale reservations, no overselling, cumulative fill idempotency, tracked basis and realized results, reconciliation resets, optimistic revisions, persistence rollback and restart, underweight funding, cash reserves, external cash-flow coverage, estimated returns, benchmark normalization, and unavailable-data handling. Broker tests also cover account selection, immutable reviews, explicit confirmation, expiration, fresh funds and holdings, duplicate clicks, rejected and ambiguous orders, OAuth PKCE/state, resource scope selection, trusted endpoint restrictions, and no write replay.
+
+For local release **2026.11.11.2**, **280 Node tests and 7 package tests passed**, along with TypeScript checking and both interface builds. The shutdown tests include real server processes, held incomplete HTTP requests, port closure, journal preservation, in-flight order outcomes using fixtures, and refusal of unverified stop targets. Browser QA used the extracted local package through the managed preview bridge: both shutdown controls, cancellation, confirmation, and the completion screen worked; a separate packaged-process check confirmed that the standalone stop helper closes the loopback port and the process exits successfully. Windows-specific process inspection was reviewed and fixture-tested, but native Windows execution was not available.
+
+For connection release **2026.11.11.3**, **293 Node tests and 7 package tests passed**, with no failures or skipped Node cases. TypeScript checking and the local interface build passed; the release workflow also builds the hosted interface before publication. Regression fixtures exercise streaming compatibility, bounded protocol replies, revoked refresh credentials, temporary post-authorization setup failures, callback notices, and unsent versus uncertain orders. Two independent reviews found no blocking issue in the final connection changes. Browser QA of the built local interface with an isolated disconnected-status fixture confirmed that a cancellation message survives the initial status read and a manual refresh, callback query parameters are removed, and dismissing the notice works. [The captured view](docs/qa/connection-message.jpg) shows that fixture, not a live Robinhood callback. No live Robinhood authorization, account, or order request was made in this follow-up audit; native Windows execution remains unverified.
 
 Run from the full source checkout:
 

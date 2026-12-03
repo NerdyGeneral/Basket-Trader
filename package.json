@@ -8,7 +8,7 @@
   "scripts": {
     "build": "vite build --config vite.local.config.ts",
     "start": "node --experimental-strip-types local/server.mjs --open",
-    "test": "node --experimental-strip-types --test tests/basket-engine.test.ts tests/broker-service.test.mjs tests/connection-refresh.test.mjs tests/local-connection.test.mjs tests/local-server.test.mjs tests/oauth-callback.test.mjs tests/performance-service.test.mjs tests/portfolio-analytics.test.mjs tests/robinhood-mcp.test.mjs tests/tracked-baskets.test.mjs tests/tracked-broker.test.mjs tests/tracked-demo.test.mjs"
+    "test": "node --experimental-strip-types --test tests/basket-engine.test.ts tests/broker-service.test.mjs tests/connection-refresh.test.mjs tests/local-connection.test.mjs tests/local-server.test.mjs tests/local-shutdown-client.test.mjs tests/local-shutdown.test.mjs tests/local-stop.test.mjs tests/oauth-callback.test.mjs tests/performance-service.test.mjs tests/portfolio-analytics.test.mjs tests/robinhood-mcp.test.mjs tests/tracked-baskets.test.mjs tests/tracked-broker.test.mjs tests/tracked-demo.test.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.7.0",
