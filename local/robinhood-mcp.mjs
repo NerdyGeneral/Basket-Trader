@@ -28,6 +28,23 @@ function fail(message, code, options) {
   return new RobinhoodMCPError(message, code, options);
 }
 
+const NETWORK_HINTS = [
+  [/^(ENOTFOUND|EAI_AGAIN|EAI_FAIL)$/, 'this computer could not look up Robinhood\'s address (DNS)'],
+  [/CERT|SELF_SIGNED|UNABLE_TO_VERIFY|UNABLE_TO_GET_ISSUER|ERR_TLS|ERR_SSL/, 'the secure connection could not be verified; antivirus HTTPS scanning, a VPN or proxy, or a wrong system clock are common causes'],
+  [/^(ECONNREFUSED|ECONNRESET|EACCES|EPERM|ENETUNREACH|EHOSTUNREACH|ETIMEDOUT|EPIPE|UND_ERR_CONNECT_TIMEOUT|UND_ERR_SOCKET)$/, 'the connection was blocked or dropped; a firewall, VPN or security program may be blocking this copy of the app'],
+];
+/** A short, secret-free reason for a failed connection: only the platform's
+ * error code is read, never the message, request or response. */
+function networkReason(error) {
+  for (let current = error, depth = 0; current && typeof current === 'object' && depth < 4; current = current.cause, depth += 1) {
+    const code = current.code;
+    if (typeof code !== 'string' || !/^[A-Z][A-Z0-9_]{2,48}$/.test(code)) continue;
+    const hint = NETWORK_HINTS.find(([pattern]) => pattern.test(code))?.[1];
+    return hint ? `${code}: ${hint}` : code;
+  }
+  return '';
+}
+
 function brokerUrl(value, label) {
   let url;
   try { url = new URL(value); } catch { throw fail(`Robinhood supplied an invalid ${label} URL.`, 'UNTRUSTED_ENDPOINT'); }
@@ -418,7 +435,8 @@ export class RobinhoodMCP {
     } catch (error) {
       if (error instanceof RobinhoodMCPError) throw error;
       if (controller.signal.aborted) throw fail('Robinhood did not respond in time. Check order status before retrying a trade.', 'TIMEOUT');
-      throw fail('Could not reach Robinhood. Check your connection; a submitted trade may still have reached the broker.', 'NETWORK');
+      const reason = networkReason(error);
+      throw fail(`Could not reach Robinhood${reason ? ` (${reason})` : ''}. Check your connection; a submitted trade may still have reached the broker.`, 'NETWORK');
     } finally { clearTimeout(timer); }
   }
 

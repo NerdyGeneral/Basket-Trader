@@ -732,3 +732,21 @@ test('valid provider failures are consumed with safe codes and require a success
   await assert.rejects(failedSave.client.prepareForRequest(), { code: 'STATE_PERSISTENCE_FAILED' });
   assert.equal(failedSave.calls.some(call => call.url === TOKEN), false);
 });
+
+test('a failed connection names its cause by platform error code only, never by message', async () => {
+  const cases = [
+    [{ code: 'ENOTFOUND' }, /\(ENOTFOUND: this computer could not look up Robinhood's address/],
+    [{ code: 'SELF_SIGNED_CERT_IN_CHAIN' }, /\(SELF_SIGNED_CERT_IN_CHAIN: the secure connection could not be verified/],
+    [{ code: 'ECONNRESET' }, /\(ECONNRESET: the connection was blocked or dropped/],
+    [{ code: 'UND_ERR_SOMETHING_NEW' }, /Could not reach Robinhood \(UND_ERR_SOMETHING_NEW\)\./],
+    [{ code: `secret ${ACCESS}` }, /Could not reach Robinhood\. Check your connection/],
+    [undefined, /Could not reach Robinhood\. Check your connection/],
+  ];
+  for (const [cause, expected] of cases) {
+    const f = fixture({ intercept: () => { throw new TypeError(`fetch failed for ${ACCESS}`, { cause: cause && Object.assign(new Error(`detail ${REFRESH}`), cause) }); } });
+    const error = await f.client.beginAuth().catch(error => error);
+    assert.equal(error.code, 'NETWORK');
+    assert.match(error.message, expected);
+    assert.equal(error.message.includes(ACCESS) || error.message.includes(REFRESH), false);
+  }
+});
