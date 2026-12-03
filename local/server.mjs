@@ -52,15 +52,18 @@ const persistState = (state) => {
     journalQueue = write.catch(() => {});
     return write;
 };
+// The local journal is a file on this computer, so basket records get far more
+// room than the default. Reviews must name the newest batch the page has shown.
+const localOptions = { requireSeenBatch: true, basketStateBytes: 4_000_000 };
 let service;
 try {
-  service = new BrokerService({ mcp, persistState, initialBatches, initialPerformanceHistory, initialBasketBook, initialAnalyticsState });
+  service = new BrokerService({ mcp, persistState, initialBatches, initialPerformanceHistory, initialBasketBook, initialAnalyticsState, ...localOptions });
 } catch {
   // Valid JSON can still contain invalid saved orders or basket ownership.
   // Keep the interface available for the recovery message, but never replace
   // the original journal or allow a fresh trading session over missing history.
   journalError = journalFailureMessage;
-  service = new BrokerService({ mcp, persistState });
+  service = new BrokerService({ mcp, persistState, ...localOptions });
 }
 const connection = new LocalConnectionSession({ mcp, service });
 

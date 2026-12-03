@@ -164,6 +164,29 @@ function extractQuotes(rows, symbols, now) {
   }
   return quotes;
 }
+const SHARE_UNITS = 100_000_000;
+function shareUnits(value) {
+  const parsed = Number(value ?? 0);
+  return Number.isFinite(parsed) ? Math.round(parsed * SHARE_UNITS) : 0;
+}
+/** Shares of one basket row still free to sell after its open sell orders.
+ * Whole 1e-8 share units keep float noise such as 0.3 - 0.1 out of planning. */
+function availableAfterPendingSells(row, pending) {
+  const reserved = pending.filter(order => order.side === 'sell' && order.symbol === row.symbol)
+    .reduce((total, order) => total + Math.max(0, shareUnits(order.quantity) - shareUnits(order.filledQuantity)), 0);
+  return Math.max(0, Math.min(shareUnits(row.availableQuantity), shareUnits(row.quantity) - reserved)) / SHARE_UNITS;
+}
+/** Unfilled dollars of open buy orders, by symbol, in whole cents. */
+function pendingBuyAmounts(pending) {
+  const amounts = {};
+  for (const order of pending) {
+    if (order.side !== 'buy' || !Number.isFinite(order.amount)) continue;
+    const filled = Number(order.filledQuantity ?? 0) * Number(order.averagePrice ?? 0);
+    const cents = Math.round((order.amount - (Number.isFinite(filled) ? filled : 0)) * 100);
+    if (cents > 0) amounts[order.symbol] = ((amounts[order.symbol] ?? 0) * 100 + cents) / 100;
+  }
+  return amounts;
+}
 function refreshedOrderIssue(row, order) {
   if (!order || typeof order !== 'object' || order.id !== row.orderId || order.symbol !== row.symbol || order.side !== row.side) {
     return 'The broker did not return a matching order identity. Check Robinhood Activity before trading again.';
@@ -197,13 +220,18 @@ function refreshedOrderIssue(row, order) {
  * Hosted callers must serialize all operations for one user with a durable lock.
  */
 export class BrokerService {
-  constructor({ mcp, persist = async () => {}, persistState, initialBatches = [], initialReviews = [], initialPerformanceHistory = {}, initialBasketBook, initialAnalyticsState, now = () => Date.now() }) {
+  /** requireSeenBatch: every review must name the newest batch its page has
+   * shown, so a result the user never saw cannot be followed by a repeat.
+   * basketStateBytes: storage limit for basket records (default 500,000). */
+  constructor({ mcp, persist = async () => {}, persistState, initialBatches = [], initialReviews = [], initialPerformanceHistory = {}, initialBasketBook, initialAnalyticsState, now = () => Date.now(), requireSeenBatch = false, basketStateBytes }) {
     if (typeof persist !== 'function' || (persistState !== undefined && typeof persistState !== 'function')) throw new TypeError('Persistence hooks must be functions.');
     this.mcp = mcp;
     this.persist = persist;
     this.persistState = persistState;
     this.now = now;
-    this.book = new BasketBook({ state: initialBasketBook, now, id: randomUUID });
+    this.requireSeenBatch = requireSeenBatch === true;
+    this.newBook = state => new BasketBook({ state, now, id: randomUUID, ...(basketStateBytes === undefined ? {} : { maxStateBytes: basketStateBytes }) });
+    this.book = this.newBook(initialBasketBook);
     this.analyticsState = restoreAnalyticsState(initialAnalyticsState);
     this.performanceHistory = restorePerformanceHistory(initialPerformanceHistory, this.now());
     this.batches = restoreBatches(initialBatches);
@@ -256,7 +284,7 @@ export class BrokerService {
       }
       await this.saveJournal();
       return result;
-    } catch (error) { this.book = new BasketBook({ state: previous, now: this.now, id: randomUUID }); throw this.bookError(error); }
+    } catch (error) { this.book = this.newBook(previous); throw this.bookError(error); }
   }
   async loadBasketAccount(accountNumber, { checkedAccount } = {}) {
     const account = checkedAccount ?? await this.selectAccount(accountNumber);
@@ -295,11 +323,9 @@ export class BrokerService {
     const result = this.book.snapshot(accountNumber, data.holdings);
     for (const basket of result.baskets) {
       const pending = this.pendingOrders(accountNumber, basket.id);
-      for (const row of basket.holdings) {
-        const reserved = pending.filter(order => order.side === 'sell' && order.symbol === row.symbol).reduce((total, order) => total + Math.max(0, Number(order.quantity ?? 0) - Number(order.filledQuantity ?? 0)), 0);
-        row.availableQuantity = Math.max(0, Math.min(row.availableQuantity ?? 0, row.quantity - reserved));
-      }
+      for (const row of basket.holdings) row.availableQuantity = availableAfterPendingSells(row, pending);
       basket.pendingOrders = pending.length;
+      basket.pendingBuys = pendingBuyAmounts(pending);
     }
     return { ...result, ...balanceFields(data.portfolio), accountValue: balanceFields(data.portfolio).totalValue, accountLabel: accountLabel(data.account), warnings: data.warnings, pendingOrders: this.pendingOrders(accountNumber).length };
   }
@@ -320,7 +346,7 @@ export class BrokerService {
       this.book.observe(input.accountNumber, data.holdings);
       await this.saveJournal();
       return this.basketAccountResult(input.accountNumber, data);
-    } catch (error) { this.book = new BasketBook({ state: previous, now: this.now, id: randomUUID }); throw this.bookError(error); }
+    } catch (error) { this.book = this.newBook(previous); throw this.bookError(error); }
   }
   async reconcileBaskets(input) {
     if (input.confirm !== true) throw new AppError('Review the proposed ownership quantities and confirm reconciliation.');
@@ -342,7 +368,7 @@ export class BrokerService {
       }
       await this.saveJournal();
       return this.basketAccountResult(input.accountNumber, data);
-    } catch (error) { this.book = new BasketBook({ state: previous, now: this.now, id: randomUUID }); this.batches = previousBatches; throw this.bookError(error); }
+    } catch (error) { this.book = this.newBook(previous); this.batches = previousBatches; throw this.bookError(error); }
   }
   async analytics(input) {
     try {
@@ -392,7 +418,7 @@ export class BrokerService {
     const basket = current.baskets.find(row => row.id === review.basketId && !row.archivedAt);
     if (!basket) throw new AppError('This tracked basket is unavailable. Prepare a fresh review.', 409);
     const pending = this.pendingOrders(review.accountNumber, review.basketId).filter(row => row.refId !== excludeRefId);
-    return basket.holdings.map(row => ({ ...row, availableQuantity: Math.max(0, Math.min(row.availableQuantity ?? 0, row.quantity - pending.filter(order => order.symbol === row.symbol && order.side === 'sell').reduce((sum, order) => sum + Math.max(0, Number(order.quantity ?? 0) - Number(order.filledQuantity ?? 0)), 0))) }));
+    return basket.holdings.map(row => ({ ...row, availableQuantity: availableAfterPendingSells(row, pending) }));
   }
   async recordPerformanceObservation(accountNumber, portfolio) {
     const result = recordPortfolioObservation(this.performanceHistory, accountNumber, portfolio, this.now());
@@ -481,12 +507,22 @@ export class BrokerService {
       }
     }
   }
+  /** The page states the newest batch it has shown. A batch whose response was
+   * lost, or that finished after a reload, must be seen before another review. */
+  requireLatestBatchSeen(lastBatchId) {
+    if (!this.requireSeenBatch && lastBatchId === undefined) return;
+    if ((lastBatchId ?? null) === (this.batches.at(-1)?.batchId ?? null)) return;
+    const error = new AppError('A batch was submitted that this page has not shown yet. Check its results in Order activity before preparing another batch. No order was sent.', 409);
+    error.code = 'UNSEEN_BATCH';
+    throw error;
+  }
   assertReconciled() {
     if (this.batches.some(b => b.needsReconciliation || b.accountingIssue)) throw new AppError('An earlier batch has an uncertain outcome or a basket accounting difference. Check Activity and reconcile tracked holdings before preparing another batch.', 409);
   }
   async review(input) {
     this.requireConnected(); this.assertReconciled();
     if (this.busy) throw new AppError('A batch is being submitted. Wait for its results.', 409);
+    this.requireLatestBatchSeen(input.lastBatchId);
     let tracked;
     if (input.basketId !== undefined) {
       const saved = this.book.list();
@@ -519,14 +555,18 @@ export class BrokerService {
     }
     const funds = input.useMargin ? snapshot.buyingPower : Math.min(snapshot.buyingPower, snapshot.cashBuyingPower);
     if (input.action === 'buy' && (snapshot.cashBuyingPower < 0 || input.budget + cashReserve > funds + 0.000001)) throw new AppError('The basket and reserved amount exceed the currently available buying power for your selected cash/margin setting. Refresh and reduce the budget.', 422);
+    // Open buy orders from this basket (or, for a template, from earlier template batches).
+    const openBuys = input.action === 'buy' ? pendingBuyAmounts(this.pendingOrders(input.accountNumber, tracked?.id).filter(row => row.basketId === tracked?.id)) : {};
     let plan;
     try {
       plan = input.action === 'buy'
-        ? (tracked ? planBasketFunding({ items, holdings: trackedSnapshot.holdings, budget: input.budget, mode: allocationMode, cashReserve, buyingPower: funds }) : allocateBuy(items, input.budget))
+        ? (tracked ? planBasketFunding({ items, holdings: trackedSnapshot.holdings, budget: input.budget, mode: allocationMode, cashReserve, buyingPower: funds, pendingBuys: openBuys }) : allocateBuy(items, input.budget))
         : allocateSell(items, tracked ? trackedSnapshot.holdings : snapshot.holdings, input.sellPercent);
     } catch (error) { throw this.bookError(error); }
     if (plan.errors.length) throw new AppError(plan.errors.join(' '), 422);
     if (!plan.orders.length) throw new AppError('This basket contains no eligible orders of at least $1.', 422);
+    const repeated = plan.orders.filter(row => openBuys[row.symbol] > 0).map(row => row.symbol);
+    if (repeated.length) plan.warnings.push(`${repeated.join(', ')} already ${repeated.length === 1 ? 'has an open buy order' : 'have open buy orders'} from an earlier batch ($${repeated.reduce((sum, symbol) => sum + openBuys[symbol], 0).toFixed(2)} not yet filled). This review adds new orders; it does not replace them.`);
     if (tracked) this.requireBasketFillCapacity(plan.orders.length);
     await this.ensureTradable(account, plan.orders);
     const orders = [];
@@ -599,9 +639,12 @@ export class BrokerService {
       await this.saveJournal();
       for (let i = 0; i < review.orders.length; i++) {
         const row = review.orders[i], outcome = batch.orders[i];
-        if (Date.parse(review.expiresAt) <= this.now()) {
+        // Expiry gates only the start of dispatch. Once the first order is sent,
+        // the confirmed batch continues so the clock cannot split it; every later
+        // order still gets the fresh funds and holdings checks below.
+        if (i === 0 && Date.parse(review.expiresAt) <= this.now()) {
           batch.stopped = true;
-          batch.stopReason = 'The review expired while the batch was being submitted. Remaining orders were not sent.';
+          batch.stopReason = 'The review expired before the first order was sent. No orders were sent.';
           break;
         }
         // Account activity outside this app can change cash and sellable shares
@@ -627,9 +670,9 @@ export class BrokerService {
           if (error.details !== undefined) outcome.brokerDetails = error.details;
           break;
         }
-        if (Date.parse(review.expiresAt) <= this.now()) {
+        if (i === 0 && Date.parse(review.expiresAt) <= this.now()) {
           batch.stopped = true;
-          batch.stopReason = 'The review expired during fresh account verification. Remaining orders were not sent.';
+          batch.stopReason = 'The review expired during fresh account verification. No orders were sent.';
           break;
         }
         outcome.state = 'submitting';
@@ -681,7 +724,7 @@ export class BrokerService {
       throw error;
     } finally { this.busy = false; }
   }
-  history() { return { batches: [...this.batches].reverse().map(publicBatch) }; }
+  history() { return { batches: [...this.batches].reverse().map(publicBatch), latestBatchId: this.batches.at(-1)?.batchId ?? null }; }
   async refresh({ batchId, accountNumber }) {
     if (this.busy) throw new AppError('Wait for the active batch to finish submitting.', 409);
     const batch = this.batches.find(b => b.batchId === batchId);

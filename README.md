@@ -62,7 +62,7 @@ Account observations are stored separately for each exact brokerage account, ins
 
 ### Account and basket results
 
-The results panel offers **1W, 1M, 3M, 1Y, and ALL** windows over available observations. Select the whole account or one tracked basket, then choose recorded value or estimated return. Each chart shows its actual observed period. A basket chart begins at its tracking baseline and needs at least two observations at different times.
+The results panel offers **1W, 1M, 3M, 1Y, and ALL** windows over available observations. Select the whole account or one tracked basket, then choose recorded value or estimated return. Each chart shows its actual observed period. Basket readings from the last 48 hours are kept in full; older ones are reduced to one per day, and the oldest are thinned further if a record approaches its storage limit, so chart history never blocks viewing baskets, releasing shares, or tracked orders. The baseline reading is always kept. A basket chart begins at its tracking baseline and needs at least two observations at different times.
 
 Account return is a **Modified Dietz estimate**, which adjusts the observed value change for the amount and timing of external money added or removed. The connection does not automatically provide a complete deposit, withdrawal, and transfer history. Record completed external cash flows with their actual amount and time, then explicitly confirm coverage for the displayed start and end dates. Changing the period, refreshing, or editing a cash-flow record requires another coverage confirmation. Do not confirm complete coverage if transfers are missing or cannot be valued reliably. Buying or selling a stock within the account is not an external deposit or withdrawal. Recording a cash flow is bookkeeping and does not transfer money.
 
@@ -112,7 +112,7 @@ Both editions discover Robinhood's OAuth endpoints and register only if Robinhoo
 Saved allocations can be edited before they are complete, but purchase reviews require target weights totaling 100%. Enter a dollar budget or use a percentage shortcut based on available funds after your reserve. Tracked baskets offer two modes:
 
 - **Buy by target percentages** splits the new purchase using the saved mix, regardless of the basket's current holdings.
-- **Bring holdings toward target** directs new money toward deficits against the target values after adding the budget. It does not sell overweight holdings. Current prices are required for every held security, including zero-target holdings, so the current basket value can be verified.
+- **Bring holdings toward target** directs new money toward deficits against the target values after adding the budget. It does not sell overweight holdings. Current prices are required for every held security, including zero-target holdings, so the current basket value can be verified. The unfilled dollars of buy orders this basket already has open are counted as if they were already held, so repeating a review while earlier orders are still queued does not fund the same gap twice. Any buy review that repeats a symbol with an open buy order shows a warning; new orders add to open ones and never replace them.
 
 For example, a basket holding **$600 / $400** at a **50% / 50%** target directs a new **$200** entirely to the second holding when bringing holdings toward target. Buying that same $200 by target percentages would put $100 into each. These are arithmetic illustrations, not investment recommendations.
 
@@ -134,7 +134,7 @@ Order quantities are rounded down to six decimal places even though ownership re
 
 ### Review and submit
 
-The app checks account access, current buying power or sellable shares, fractional tradability and a broker review for every child order. It shows the broker's quote disclosures and any pre-trade alerts. You must explicitly confirm the concrete review. Reviews expire after three minutes. Changing saved allocation or ownership records invalidates a tracked review; background value observations do not. The server uses the stored reviewed order details rather than accepting edited order fields from the browser.
+The app checks account access, current buying power or sellable shares, fractional tradability and a broker review for every child order. It shows the broker's quote disclosures and any pre-trade alerts. You must explicitly confirm the concrete review. Reviews expire after three minutes: an expired review cannot be started. Once the first order of a confirmed batch has been sent, the remaining orders of that same batch are still sent even if the three minutes pass while Robinhood is responding, so a slow connection does not leave a basket half-submitted. Funds, reserve, and sellable shares are still rechecked before each order. Changing saved allocation or ownership records invalidates a tracked review; background value observations do not. The server uses the stored reviewed order details rather than accepting edited order fields from the browser.
 
 Buys use dollar-based **market** orders. Sells use share-based **market** orders. Both request **regular hours**, good for day. This release does not support limit orders, options, short selling, scheduled trading, or automatic rebalance transactions. Market prices are not guaranteed. Selling may realize a taxable gain or loss.
 
@@ -149,6 +149,8 @@ Refresh a batch to ask Robinhood for the state of each recorded order. Explicitl
 If the network or app stops during submission, the result may be unknown. **Do not submit the basket again.** Check Robinhood Activity for the actual orders. The app blocks new reviews until you confirm that you checked the uncertain batch. That acknowledgment does not resend, cancel, or mark an order as filled. A separate basket accounting difference continues to block trading until holdings reconciliation is confirmed.
 
 The server records each order reference before dispatch. Duplicate submissions of the same reviewed basket return the existing result. There are no automatic trade retries. Separate new reviews represent new potential orders, so verify the previous batch first.
+
+The local app also refuses to prepare a new review until the page has shown the newest recorded batch. If a batch was recorded but its confirmation never reached the page—for example after a reload or a dropped connection during submission—the app opens **Order activity** with a notice instead of preparing another batch. This is a prompt to check, not proof of what executed; Robinhood Activity remains the authority. The first start after updating from an earlier version shows this notice once if any batch has been recorded.
 
 ## Data and privacy
 

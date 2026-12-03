@@ -56,7 +56,7 @@ test('local HTTP server requires its session, exact Host and same-origin explici
     assert.equal((await fetch(`${origin}/api/broker/submit`, { headers: { Cookie: cookie } })).status, 404);
     assert.equal((await fetch(`${origin}/local/robinhood-mcp.mjs`)).status, 404);
     const history = await fetch(`${origin}/api/broker/history`, { headers: { Cookie: cookie } });
-    assert.deepEqual(await history.json(), { batches: [] });
+    assert.deepEqual(await history.json(), { batches: [], latestBatchId: null });
     // A failed/cancelled callback must return to the UI without retaining codes
     // or state in the URL, and ambiguous callbacks never reach the provider.
     for (const query of ['state=first&state=second&code=fixture', 'code=fixture&error=access_denied', 'iss=first&iss=second&error=access_denied']) {

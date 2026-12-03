@@ -870,3 +870,30 @@ test('legacy batches require an unambiguous private saved review before automati
   await withReview.service.refresh({ batchId: batch.batchId, accountNumber: 'ACCOUNT-1234' });
   assert.equal(withReview.service.exportState().batches[0].accountNumber, 'ACCOUNT-1234');
 });
+
+test('a review that expires after the first order is sent still completes the confirmed batch', async () => {
+  let h;
+  h = harness({ tool: async (name, args, context) => {
+    const result = await context.defaultTool(name, args);
+    if (name === 'place_equity_order' && context.calls.filter(call => call.name === name).length === 1) h.advance(180_000);
+    return result;
+  } });
+  const review = await h.service.review(buyInput({ items: ['AAPL', 'MSFT', 'NVDA', 'VOO'].map(symbol => ({ symbol, weight: 25 })) }));
+  h.advance(160_000);
+  const batch = await h.service.submit({ reviewId: review.reviewId, confirm: true });
+  assert.equal(h.places().length, 4);
+  assert.deepEqual(batch.orders.map(row => row.state), ['queued', 'queued', 'queued', 'queued']);
+  assert.equal(batch.stopped, false);
+  assert.equal(batch.stopReason, undefined);
+  // Later orders keep their fresh funds check even after the review time has passed.
+  let h2;
+  h2 = harness({ tool: async (name, args, context) => {
+    const result = await context.defaultTool(name, args);
+    if (name === 'place_equity_order') { h2.advance(180_000); context.state.buyingPower = '10.00'; context.state.cashBuyingPower = '10.00'; }
+    return result;
+  } });
+  const review2 = await h2.service.review(buyInput());
+  const batch2 = await h2.service.submit({ reviewId: review2.reviewId, confirm: true });
+  assert.deepEqual(batch2.orders.map(row => row.state), ['queued', 'not_sent']);
+  assert.match(batch2.orders[1].error, /Buying power changed/);
+});

@@ -10,7 +10,7 @@ import "./tracked-baskets.css";
 type Item = { symbol: string; weight: number; name?: string };
 type SavedBasket = { id: string; name: string; items: Item[]; accountNumber: string | null; archivedAt: string | null; createdAt?: string; updatedAt?: string };
 type Position = { symbol: string; quantity: number; availableQuantity: number; price: number | null; marketValue: number | null; trackingBasis?: number | null; unrealizedGain?: number | null; targetWeight?: number; currentWeight?: number | null; drift?: number | null };
-type BasketSnapshot = SavedBasket & { holdings: Position[]; marketValue: number | null; unrealizedGain: number | null; realizedGain: number | null; trackingNotice?: string; netContributions: number; history?: { at: string; value: number }[] };
+type BasketSnapshot = SavedBasket & { holdings: Position[]; marketValue: number | null; unrealizedGain: number | null; realizedGain: number | null; trackingNotice?: string; pendingBuys?: Record<string, number>; netContributions: number; history?: { at: string; value: number }[] };
 type BookList = { revision: number; baskets: SavedBasket[] };
 type Snapshot = { revision: number; baskets: BasketSnapshot[]; unassigned: Position[]; exposure: { symbol: string; quantity: number; marketValue: number | null; baskets: { id: string; name: string; quantity: number }[] }[]; issues: { symbol: string; message: string; allocated: number; actual: number }[]; asOf: string; buyingPower?: number | null; cashBuyingPower?: number | null; accountValue?: number | null; accountLabel?: string };
 type Request = <T>(path: string, body?: unknown, shouldSend?: () => boolean) => Promise<T>;
@@ -84,14 +84,16 @@ export function TrackedBasketsPanel(props: Props) {
   const bound = !!selected && selected.accountNumber === effectiveAccount && !!effectiveAccount;
   const power = mode === "demo" ? demoRef.current?.buyingPower ?? demoBuyingPower : useMargin ? snapshot?.buyingPower : valid(snapshot?.buyingPower) && valid(snapshot?.cashBuyingPower) ? Math.min(snapshot.buyingPower, snapshot.cashBuyingPower) : null;
   const selectedPositions = current?.holdings ?? [];
+  // Unfilled dollars of this basket's open buy orders; the server counts the same amounts.
+  const pendingBuys = current?.pendingBuys;
   const parsedBudget = Number(budget), parsedReserve = Number(reserve), parsedSell = Number(sellPercent);
   const plan: any = useMemo(() => {
     if (!selected) return { orders: [], errors: ["Create a basket to start."], warnings: [], total: 0, unspent: 0 };
     try {
       if (side === "sell") return allocateSell(selectedPositions.filter(p => p.quantity > 0).map(p => ({ symbol: p.symbol, weight: selected.items.find(item => item.symbol === p.symbol)?.weight ?? 0 })), selectedPositions.map(p => ({ symbol: p.symbol, quantity: p.quantity, availableQuantity: p.availableQuantity, price: p.price ?? 0 })), parsedSell);
-      return (planBasketFunding as any)({ items: selected.items, holdings: selectedPositions, budget: parsedBudget, mode: allocationMode, cashReserve: parsedReserve, buyingPower: power });
+      return (planBasketFunding as any)({ items: selected.items, holdings: selectedPositions, budget: parsedBudget, mode: allocationMode, cashReserve: parsedReserve, buyingPower: power, pendingBuys: pendingBuys ?? {} });
     } catch (e) { return { orders: [], errors: [(e as Error).message], warnings: [], total: 0, unspent: 0 }; }
-  }, [selected, selectedPositions, side, parsedBudget, parsedReserve, parsedSell, allocationMode, power]);
+  }, [selected, selectedPositions, pendingBuys, side, parsedBudget, parsedReserve, parsedSell, allocationMode, power]);
   const validation = [...(plan.errors ?? [])];
   if (!bound) validation.unshift("Link this basket to the selected account before assigning shares or preparing trades.");
   if (!fresh) validation.unshift(mode === "live" && !connected ? "Connect Robinhood to load live holdings." : "Update holdings before preparing a trade.");
@@ -209,7 +211,7 @@ export function TrackedBasketsPanel(props: Props) {
         if (!currentRequest()) return;
         onReview({ ...result, demo: false, basketName: selected.name, accountLabel });
       }
-    } catch (e) { if (currentRequest()) setError((e as Error).message); }
+    } catch (e) { if (currentRequest() && (e as { code?: string }).code !== "UNSEEN_BATCH") setError((e as Error).message); }
     finally { if (currentScope()) setBusy(""); }
   }
 

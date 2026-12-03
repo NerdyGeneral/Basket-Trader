@@ -7,7 +7,7 @@ import { BrokerService } from '../local/broker-service.mjs';
 const ACCOUNT = 'TRACKED-1234';
 const position = (symbol, quantity, available = quantity) => ({ symbol, quantity: String(quantity), shares_available_for_sells: String(available), average_buy_price: '20.00' });
 const mix = [{ symbol: 'AAPL', weight: 50 }, { symbol: 'MSFT', weight: 50 }];
-function harness({ initial, state: inputState = {}, clock: initialClock = 1_800_000_000_000 } = {}) {
+function harness({ initial, state: inputState = {}, clock: initialClock = 1_800_000_000_000, service: serviceOptions = {} } = {}) {
   let clock = initialClock;
   const calls = [], saved = [];
   const state = { positions: [], prices: {}, buyingPower: '1000.00', cashBuyingPower: '1000.00', orders: {}, failPersistence: false, ...structuredClone(inputState) };
@@ -31,7 +31,7 @@ function harness({ initial, state: inputState = {}, clock: initialClock = 1_800_
       default: throw new Error(`Unexpected fake broker tool: ${name}`);
     }
   } };
-  const service = new BrokerService({ mcp, now: () => clock,
+  const service = new BrokerService({ mcp, now: () => clock, ...serviceOptions,
     initialBatches: initial?.batches ?? [], initialReviews: initial?.reviews ?? [],
     initialBasketBook: initial?.basketBook, initialAnalyticsState: initial?.analyticsState,
     initialPerformanceHistory: initial?.performanceHistory ?? {},
@@ -39,7 +39,7 @@ function harness({ initial, state: inputState = {}, clock: initialClock = 1_800_
   });
   return { service, state, calls, saved, now: () => clock, advance: ms => { clock += ms; },
     places: () => calls.filter(call => call.name === 'place_equity_order'),
-    restart: () => harness({ initial: saved.at(-1), state, clock }),
+    restart: () => harness({ initial: saved.at(-1), state, clock, service: serviceOptions }),
   };
 }
 const revision = h => h.service.basketList().revision;
@@ -291,4 +291,69 @@ test('explicit completed cash-flow records persist with their own revision and r
   assert.equal(removed.revision, 2);
   assert.deepEqual(removed.flows, []);
   assert.equal(h.places().length, 0);
+});
+
+test('a tracked purchase can be reviewed while a sale from the same basket is still open', async () => {
+  const h = harness({ state: { positions: [position('AAPL', 0.3)] } });
+  await save(h, 'core', [{ symbol: 'AAPL', weight: 100 }]);
+  await assign(h, 'core', 'AAPL', 0.3);
+  const sale = await submit(h, await review(h, { action: 'sell', sellPercent: 33.3334 }));
+  assert.deepEqual(sale.orders.map(row => [row.quantity, row.state]), [['0.1', 'queued']]);
+  const open = await snapshot(h);
+  assert.equal(open.baskets[0].holdings[0].availableQuantity, 0.2, 'reserved shares are subtracted without float noise');
+  const purchase = await review(h, { budget: 200 });
+  assert.deepEqual(purchase.orders.map(row => [row.symbol, row.dollar_amount]), [['AAPL', '200.00']]);
+  const rest = await review(h, { action: 'sell', sellPercent: 100 });
+  assert.deepEqual(rest.orders.map(row => row.quantity), ['0.2'], 'a second sale can use exactly the unreserved shares');
+});
+
+test('repeating a toward-target purchase counts the open buy order instead of funding the same gap twice', async () => {
+  const h = harness({ state: { positions: [position('AAPL', 6), position('MSFT', 4)] } });
+  await save(h); await assign(h, 'core', 'AAPL', 6); await assign(h, 'core', 'MSFT', 4);
+  const first = await review(h, { allocationMode: 'underweight' });
+  assert.deepEqual(first.orders.map(row => [row.symbol, row.dollar_amount]), [['MSFT', '200.00']]);
+  const batch = await submit(h, first);
+  assert.deepEqual((await snapshot(h)).baskets[0].pendingBuys, { MSFT: 200 });
+  const repeat = await review(h, { allocationMode: 'underweight' });
+  assert.deepEqual(repeat.orders.map(row => [row.symbol, row.dollar_amount]), [['AAPL', '100.00'], ['MSFT', '100.00']]);
+  assert.ok(repeat.warnings.some(text => /Open buy orders worth \$200\.00 are counted/.test(text)));
+  assert.ok(repeat.warnings.some(text => /MSFT already has an open buy order .*\$200\.00 not yet filled/.test(text)));
+  const byWeights = await review(h, { allocationMode: 'weights' });
+  assert.ok(byWeights.warnings.some(text => /MSFT already has an open buy order/.test(text)), 'target-percentage purchases are warned, not changed');
+  assert.deepEqual(byWeights.orders.map(row => row.dollar_amount), ['100.00', '100.00']);
+  // Once the fill is recorded the shares are held and nothing is pending.
+  report(h, batch, { state: 'filled', cumulative_quantity: '2', average_price: '100' });
+  h.state.positions = [position('AAPL', 6), position('MSFT', 6)];
+  await refresh(h, batch);
+  assert.deepEqual((await snapshot(h)).baskets[0].pendingBuys, {});
+  const settled = await review(h, { allocationMode: 'underweight' });
+  assert.deepEqual(settled.orders.map(row => [row.symbol, row.dollar_amount]), [['AAPL', '100.00'], ['MSFT', '100.00']]);
+  assert.ok(!settled.warnings.some(text => /open buy order/i.test(text)));
+});
+
+test('a review must name the newest batch the page has shown before another batch can be prepared', async () => {
+  const h = harness({ service: { requireSeenBatch: true }, state: { positions: [position('AAPL', 6), position('MSFT', 4)] } });
+  await save(h); await assign(h, 'core', 'AAPL', 6); await assign(h, 'core', 'MSFT', 4);
+  assert.equal(h.service.history().latestBatchId, null);
+  const batch = await submit(h, await review(h, { lastBatchId: null }));
+  assert.equal(h.service.history().latestBatchId, batch.batchId);
+  const placed = h.places().length;
+  // The page never saw the result: a reload or a lost response leaves it with its old marker.
+  for (const lastBatchId of [undefined, null, randomUUID(), 5]) {
+    await assert.rejects(review(h, lastBatchId === undefined ? {} : { lastBatchId }), { status: 409, code: 'UNSEEN_BATCH' });
+  }
+  await assert.rejects(h.service.review({ accountNumber: ACCOUNT, action: 'buy', useMargin: false, budget: 200, items: mix }), { code: 'UNSEEN_BATCH' });
+  assert.equal(h.places().length, placed, 'nothing is sent while the latest batch is unseen');
+  const next = await review(h, { lastBatchId: batch.batchId });
+  assert.equal(next.orders.length, 2);
+  const restarted = h.restart();
+  await assert.rejects(review(restarted, { lastBatchId: null }), { code: 'UNSEEN_BATCH' });
+  assert.equal((await review(restarted, { lastBatchId: batch.batchId })).orders.length, 2);
+  // Services that do not require the marker still check one when it is supplied.
+  const lenient = harness({ state: { positions: [position('AAPL', 6)] } });
+  await save(lenient); await assign(lenient, 'core', 'AAPL', 6);
+  const seen = await submit(lenient, await review(lenient));
+  assert.equal((await review(lenient)).orders.length, 2);
+  await assert.rejects(review(lenient, { lastBatchId: null }), { code: 'UNSEEN_BATCH' });
+  assert.equal((await review(lenient, { lastBatchId: seen.batchId })).orders.length, 2);
 });

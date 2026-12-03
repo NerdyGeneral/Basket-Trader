@@ -230,10 +230,61 @@ test('observations do not invalidate revision and keep baseline plus bounded rec
   f.advance(60_000); f.book.observe(ACCOUNT, [holding('AAPL', 10, 102)]);
   let history = f.book.snapshot(ACCOUNT, [holding()]).baskets[0].history;
   assert.equal(history.length, 2); assert.equal(history[0].value, 200); assert.equal(history[1].value, 204);
-  for (let n = 0; n < 410; n++) { f.advance(15 * 60_000); f.book.observe(ACCOUNT, [holding('AAPL', 10, 102 + n)]); }
+  for (let n = 0; n < 300; n++) { f.advance(15 * 60_000); f.book.observe(ACCOUNT, [holding('AAPL', 10, 102 + n)]); }
+  history = f.book.snapshot(ACCOUNT, [holding()]).baskets[0].history;
+  const cutoff = Date.parse(history.at(-1).at) - 48 * 3_600_000;
+  const older = history.slice(1).filter(point => Date.parse(point.at) < cutoff), recent = history.filter(point => Date.parse(point.at) >= cutoff);
+  assert.equal(history[0].value, 200, 'the baseline reading is kept');
+  assert.ok(older.length >= 1 && older.length <= 3);
+  assert.equal(new Set(older.map(point => point.at.slice(0, 10))).size, older.length, 'readings older than 48 hours keep one per day');
+  assert.equal(recent.length, 193, 'recent readings keep their 15-minute detail');
+  for (let n = 0; n < 420; n++) { f.advance(24 * 3_600_000); f.book.observe(ACCOUNT, [holding('AAPL', 10, 102 + n)]); }
   history = f.book.snapshot(ACCOUNT, [holding()]).baskets[0].history;
   assert.equal(history.length, 400); assert.equal(revision(f.book), rev);
   assert.equal(new BasketBook({ state: f.book.exportState() }).list().revision, rev);
+});
+
+test('old chart readings are coarsened instead of blocking views, releases or tracked orders', () => {
+  const f = fixture(), symbols = Array.from({ length: 10 }, (_, index) => `S${String.fromCharCode(65 + index)}`);
+  const mix = symbols.map(symbol => ({ symbol, weight: 10 }));
+  const holdings = price => symbols.map((symbol, index) => holding(symbol, 1000, Number((price + index * 1.37).toFixed(2))));
+  for (let b = 0; b < 15; b++) {
+    f.save(`basket-${b}`, { items: mix });
+    for (const symbol of symbols) f.assign(`basket-${b}`, symbol, 1.2345, holdings(100));
+  }
+  const rev = revision(f.book);
+  for (let day = 0; day < 320; day++) { f.advance(24 * 3_600_000); assert.equal(f.book.observe(ACCOUNT, holdings(100 + Math.sin(day) * 7 + day * 0.013)).changed, true); }
+  assert.equal(revision(f.book), rev, 'coarsening chart readings does not invalidate ownership edits');
+  assert.ok(stateOf(f.book).length <= 400_000, 'records stay below the limit with room for fills');
+  assert.deepEqual(f.book.assertFillCapacity(20), { available: true });
+  const tracking = f.book.exportState().accounts[ACCOUNT].baskets['basket-0'];
+  assert.ok(tracking.history.length >= 24 && tracking.history.length < 320);
+  assert.equal(tracking.history.at(-1).at, f.at(), 'the newest reading is always kept');
+  assert.equal(tracking.flows.length, 10, 'flows are never removed to make room');
+  const released = f.assign('basket-0', 'SA', 0, holdings(100));
+  assert.equal(released.baskets.find(row => row.id === 'basket-0').holdings.find(row => row.symbol === 'SA').quantity, 0);
+  assert.doesNotThrow(() => new BasketBook({ state: f.book.exportState() }));
+});
+
+test('a larger local record limit accepts state the default limit rejects', () => {
+  const f = fixture(); f.save(); f.assign('growth', 'AAPL', 1, [holding()]);
+  const state = f.book.exportState();
+  state.audit = Array.from({ length: 120 }, (_, index) => ({ id: `audit-${index}`, at: f.at(), type: 'note', text: 'x'.repeat(5000) }));
+  assert.throws(() => new BasketBook({ state }), { status: 503 });
+  assert.equal(new BasketBook({ state, maxStateBytes: 4_000_000 }).list().revision, state.revision);
+  for (const maxStateBytes of [0, 499_999, 1.5, 60_000_000, '4000000']) assert.throws(() => new BasketBook({ maxStateBytes }), TypeError);
+});
+
+test('toward-target funding counts unfilled open buy orders as already held', () => {
+  const held = [holding('AAPL', 6, 100), holding('MSFT', 4, 100)];
+  const first = planBasketFunding({ items, holdings: held, budget: 200, mode: 'underweight' });
+  assert.deepEqual(first.orders.map(row => [row.symbol, row.dollarAmount]), [['MSFT', 200]]);
+  const repeat = planBasketFunding({ items, holdings: held, budget: 200, mode: 'underweight', pendingBuys: { MSFT: 200 } });
+  assert.deepEqual(repeat.orders.map(row => [row.symbol, row.dollarAmount]), [['AAPL', 100], ['MSFT', 100]]);
+  assert.ok(repeat.warnings.some(text => /Open buy orders worth \$200\.00/.test(text)));
+  const byWeights = planBasketFunding({ items, holdings: held, budget: 200, mode: 'weights', pendingBuys: { MSFT: 200 } });
+  assert.deepEqual(byWeights.orders.map(row => row.dollarAmount), [100, 100], 'buying by target percentages is unchanged');
+  for (const pendingBuys of [[], { msft: 5 }, { MSFT: -1 }, { MSFT: '200' }, { MSFT: Infinity }]) assert.ok(planBasketFunding({ items, holdings: held, budget: 200, mode: 'underweight', pendingBuys }).errors.length);
 });
 
 test('corrupt saved state, orphaned positions and incomplete flow claims are rejected', () => {
