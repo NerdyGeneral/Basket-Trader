@@ -360,3 +360,25 @@ test('toward-target funding requires complete prices and cannot double count dup
   const regular = planBasketFunding({ items, holdings: [holding('AAPL', 1, null)], budget: 100 });
   assert.deepEqual(regular.errors, [], 'fixed dollar allocations do not infer unavailable prices');
 });
+
+test('released fill records leave holdings, results and the account binding unchanged', () => {
+  let tick = Date.parse('2026-01-01T00:00:00Z'), next = 0;
+  const book = new BasketBook({ now: () => tick, id: () => `id-${next += 1}` });
+  book.save({ expectedRevision: 0, basket: { id: 'core', name: 'Core', items: [{ symbol: 'AAPL', weight: 100 }], accountNumber: 'ACCT-1' } });
+  book.applyFill({ accountNumber: 'ACCT-1', basketId: 'core', refId: 'buy-1', symbol: 'AAPL', side: 'buy', quantity: '2', averagePrice: '100' });
+  tick += 60_000;
+  book.applyFill({ accountNumber: 'ACCT-1', basketId: 'core', refId: 'sell-1', symbol: 'AAPL', side: 'sell', quantity: '2', averagePrice: '110' });
+  assert.deepEqual(book.fillRecords().map(row => row.refId), ['buy-1', 'sell-1']);
+  const revision = book.list().revision, before = book.snapshot('ACCT-1', []).baskets[0];
+  assert.deepEqual(book.releaseFills(['buy-1', 'sell-1', 'never-recorded']), { released: 2 });
+  assert.deepEqual(book.releaseFills(['buy-1']), { released: 0 });
+  assert.equal(book.list().revision, revision);
+  assert.deepEqual(book.fillRecords(), []);
+  const after = book.snapshot('ACCT-1', []).baskets[0];
+  assert.equal(after.realizedGain, 20);
+  assert.deepEqual(after.flows, before.flows);
+  // A basket that has traded stays with its account even after its records are released.
+  assert.throws(() => book.save({ expectedRevision: revision, basket: { id: 'core', name: 'Core', items: [{ symbol: 'AAPL', weight: 100 }], accountNumber: 'ACCT-2' } }), /original account/);
+  assert.throws(() => book.releaseFills('buy-1'), /invalid/);
+  new BasketBook({ state: book.exportState() });
+});

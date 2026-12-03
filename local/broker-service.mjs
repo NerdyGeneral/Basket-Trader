@@ -165,6 +165,8 @@ function extractQuotes(rows, symbols, now) {
   return quotes;
 }
 const SHARE_UNITS = 100_000_000;
+// Per-order fill records kept before fully filled orders start being closed out.
+const FILL_RECORD_TARGET = 1000;
 function shareUnits(value) {
   const parsed = Number(value ?? 0);
   return Number.isFinite(parsed) ? Math.round(parsed * SHARE_UNITS) : 0;
@@ -223,13 +225,15 @@ export class BrokerService {
   /** requireSeenBatch: every review must name the newest batch its page has
    * shown, so a result the user never saw cannot be followed by a repeat.
    * basketStateBytes: storage limit for basket records (default 500,000). */
-  constructor({ mcp, persist = async () => {}, persistState, initialBatches = [], initialReviews = [], initialPerformanceHistory = {}, initialBasketBook, initialAnalyticsState, now = () => Date.now(), requireSeenBatch = false, basketStateBytes }) {
+  constructor({ mcp, persist = async () => {}, persistState, initialBatches = [], initialReviews = [], initialPerformanceHistory = {}, initialBasketBook, initialAnalyticsState, now = () => Date.now(), requireSeenBatch = false, basketStateBytes, fillRecordTarget = FILL_RECORD_TARGET }) {
     if (typeof persist !== 'function' || (persistState !== undefined && typeof persistState !== 'function')) throw new TypeError('Persistence hooks must be functions.');
     this.mcp = mcp;
     this.persist = persist;
     this.persistState = persistState;
     this.now = now;
     this.requireSeenBatch = requireSeenBatch === true;
+    if (!Number.isSafeInteger(fillRecordTarget) || fillRecordTarget < 0 || fillRecordTarget > 1900) throw new TypeError('The fill record target must be between 0 and 1900.');
+    this.fillRecordTarget = fillRecordTarget;
     this.newBook = state => new BasketBook({ state, now, id: randomUUID, ...(basketStateBytes === undefined ? {} : { maxStateBytes: basketStateBytes }) });
     this.book = this.newBook(initialBasketBook);
     this.analyticsState = restoreAnalyticsState(initialAnalyticsState);
@@ -265,8 +269,43 @@ export class BrokerService {
     const recorded = this.book.exportState().fills;
     const pending = this.batches.filter(batch => batch.basketId).flatMap(batch => batch.orders)
       .filter(row => OPEN_ORDER_STATES.has(row.state) && !Object.hasOwn(recorded, row.refId)).length;
-    try { this.book.assertFillCapacity(orderCount + pending); }
-    catch (error) { throw this.bookError(error); }
+    try {
+      this.closeFilledOrderRecords(orderCount + pending);
+      try { this.book.assertFillCapacity(orderCount + pending); }
+      catch (error) {
+        // Short on space rather than on record count: close every eligible order, then check again.
+        if (!this.closeFilledOrderRecords(orderCount + pending, 0)) throw error;
+        this.book.assertFillCapacity(orderCount + pending);
+      }
+    } catch (error) { throw this.bookError(error); }
+  }
+  /** The book keeps one cumulative fill record per order so a repeated status
+   * read never counts twice. A fully filled order cannot report another fill,
+   * so once many records exist the oldest such orders are closed at their final
+   * fill and their records released. A closed order keeps that fill as its
+   * baseline: an identical later report is ignored and a different one stops
+   * trading for reconciliation, exactly as after Match holdings. Marking the
+   * order and releasing its record happen together, before anything is saved. */
+  closeFilledOrderRecords(expected = 0, target = this.fillRecordTarget) {
+    const records = this.book.fillRecords();
+    let excess = records.length + expected - target;
+    if (excess <= 0) return 0;
+    const rows = new Map();
+    for (const batch of this.batches) if (batch.basketId && !batch.accountingIssue) for (const row of batch.orders) rows.set(row.refId, row);
+    const closed = [];
+    for (const record of records) {
+      if (excess <= 0) break;
+      const row = rows.get(record.refId);
+      if (!row || row.accountingError) continue;
+      if (!row.basketAccountingReconciled) {
+        const price = nullableMoney(row.averagePrice), filled = shareUnits(row.filledQuantity);
+        if (row.state !== 'filled' || nullableMoney(row.filledQuantity) === null || filled <= 0 || filled !== shareUnits(record.quantity) || price === null || price <= 0) continue;
+        row.basketAccountingReconciled = true;
+        row.basketReconciliationFill = { quantity: row.filledQuantity, averagePrice: row.averagePrice };
+      }
+      closed.push(record.refId); excess -= 1;
+    }
+    return closed.length ? this.book.releaseFills(closed).released : 0;
   }
   async editBaskets(input) {
     if (this.busy) throw new AppError('Wait for the active batch before editing baskets.', 409);

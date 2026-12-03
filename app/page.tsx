@@ -50,13 +50,22 @@ function brokerApi<T>(path:string,body?:unknown,shouldSend?:()=>boolean):Promise
  if(!serializedBrokerPaths.has(path))return send();
  const request=brokerRequestQueue.then(send);brokerRequestQueue=request.catch(()=>{});return request;
 }
+// A request that never answers would otherwise leave the page waiting forever and hold up every
+// queued request behind it. Limits sit well above the server's own 25-second broker timeouts.
+const REQUEST_LIMIT_MS:Record<string,number>={submit:300_000,review:180_000};
+const DEFAULT_REQUEST_LIMIT_MS=120_000;
+function requestTimedOut(limit:number){return new BrokerRequestError(`The app did not respond within ${Math.round(limit/1000)} seconds. Nothing was retried. Check that the app is still running, then try again.`,{code:"REQUEST_TIMEOUT"})}
 async function sendApi<T>(path:string,body?:unknown):Promise<T>{
  if(body!==undefined&&!requestSession.known)await brokerApi<Status>("status");
  if(body!==undefined&&requestSession.signInRequired)throw new Error("Sign in to your workspace before connecting Robinhood.");
  if(body!==undefined&&requestSession.hosted&&!requestCsrfToken)throw new Error("Your secure session could not be verified. Refresh the page before trying again.");
  const headers:Record<string,string>={};if(body!==undefined){headers["Content-Type"]="application/json";if(requestCsrfToken)headers["x-basket-csrf"]=requestCsrfToken}
- const r=await fetch(`/api/broker/${path}`,{method:body===undefined?"GET":"POST",headers,body:body===undefined?undefined:JSON.stringify(body),cache:"no-store",credentials:"same-origin"});
- let parsed:unknown;try{parsed=await r.json()}catch{throw new Error("The server response could not be read. Check your connection.")}
+ const limit=REQUEST_LIMIT_MS[path]??DEFAULT_REQUEST_LIMIT_MS,controller=new AbortController(),timer=setTimeout(()=>controller.abort(),limit);
+ let r:Response,parsed:unknown;
+ try{
+  try{r=await fetch(`/api/broker/${path}`,{method:body===undefined?"GET":"POST",headers,body:body===undefined?undefined:JSON.stringify(body),cache:"no-store",credentials:"same-origin",signal:controller.signal})}catch(e){if(controller.signal.aborted)throw requestTimedOut(limit);throw e}
+  try{parsed=await r.json()}catch{if(controller.signal.aborted)throw requestTimedOut(limit);throw new Error("The server response could not be read. Check your connection.")}
+ }finally{clearTimeout(timer)}
  if(!parsed||typeof parsed!=="object"||Array.isArray(parsed))throw new Error("The server returned an unexpected response.");
  const p=parsed as Record<string,unknown>;
  if(path==="status"&&(r.ok||p.signInRequired===true)){requestSession={known:true,hosted:p.hosted===true,signInRequired:p.signInRequired===true};requestCsrfToken=typeof p.csrfToken==="string"?p.csrfToken:undefined;return p as T}

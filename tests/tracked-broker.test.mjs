@@ -357,3 +357,91 @@ test('a review must name the newest batch the page has shown before another batc
   await assert.rejects(review(lenient, { lastBatchId: null }), { code: 'UNSEEN_BATCH' });
   assert.equal((await review(lenient, { lastBatchId: seen.batchId })).orders.length, 2);
 });
+
+test('a fully filled order is closed at its final fill and can never be counted twice', async () => {
+  let h = harness({ service: { fillRecordTarget: 2 } });
+  await save(h);
+  const first = await submit(h, await review(h));
+  report(h, first, { state: 'filled', cumulative_quantity: '1.00000000', average_price: '100.00' }, 0);
+  report(h, first, { state: 'partially_filled', cumulative_quantity: '0.50000000', average_price: '100.00' }, 1);
+  h.state.positions = [position('AAPL', 1), position('MSFT', 0.5)]; h.advance(60_000);
+  await refresh(h, first);
+  assert.equal(Object.keys(h.saved.at(-1).basketBook.fills).length, 2);
+  const quantities = async () => Object.fromEntries((await snapshot(h)).baskets[0].holdings.map(row => [row.symbol, row.quantity]));
+  assert.deepEqual(await quantities(), { AAPL: 1, MSFT: 0.5 });
+
+  // Preparing more orders closes the finished order; the still-open one keeps its record.
+  const editRevision = revision(h);
+  const second = await submit(h, await review(h));
+  assert.equal(revision(h), editRevision, 'closing an order does not invalidate reviews or edits');
+  const stored = h.saved.at(-1);
+  const closed = stored.batches[0].orders[0], open = stored.batches[0].orders[1];
+  assert.deepEqual(Object.keys(stored.basketBook.fills), [open.refId]);
+  assert.deepEqual(closed.basketReconciliationFill, { quantity: '1.00000000', averagePrice: '100.00' });
+  assert.equal(open.basketAccountingReconciled, undefined);
+  assert.deepEqual(await quantities(), { AAPL: 1, MSFT: 0.5 });
+
+  // Reading the closed order again changes nothing; the open order still adds only its new shares.
+  report(h, first, { state: 'filled', cumulative_quantity: '1.00000000', average_price: '100.00' }, 1);
+  h.state.positions = [position('AAPL', 1), position('MSFT', 1)]; h.advance(60_000);
+  let again = await refresh(h, first);
+  assert.equal(again.needsReconciliation, false);
+  assert.deepEqual(await quantities(), { AAPL: 1, MSFT: 1 });
+  h = h.restart();
+  again = await refresh(h, first);
+  assert.equal(again.needsReconciliation, false);
+  assert.deepEqual(await quantities(), { AAPL: 1, MSFT: 1 });
+  assert.equal((await snapshot(h)).baskets[0].netContributions, 200);
+
+  // A closed order that later reports a different fill stops trading instead of being absorbed.
+  report(h, first, { cumulative_quantity: '1.50000000' }, 0);
+  again = await refresh(h, first);
+  assert.equal(again.needsReconciliation, true);
+  assert.deepEqual(await quantities(), { AAPL: 1, MSFT: 1 });
+  await assert.rejects(review(h), /accounting difference/);
+  assert.equal(second.orders.length, 2);
+});
+
+test('a journal past the former 2,000-fill limit keeps accepting tracked orders', async () => {
+  const symbols = Array.from({ length: 20 }, (_, index) => `T${String.fromCharCode(65 + index)}`);
+  const options = { service: { basketStateBytes: 4_000_000 } };
+  const round = async (h, count) => {
+    const batch = await submit(h, await review(h, { budget: 100 }));
+    assert.equal(batch.orders.length, 20);
+    batch.orders.forEach((_, index) => report(h, batch, { state: 'filled', cumulative_quantity: '0.05000000', average_price: '100.00' }, index));
+    h.state.positions = symbols.map(symbol => position(symbol, (count * 0.05).toFixed(8)));
+    h.advance(60_000);
+    assert.equal((await refresh(h, batch)).needsReconciliation, false);
+    return batch;
+  };
+  let h = harness(options);
+  await save(h, 'core', symbols.map(symbol => ({ symbol, weight: 5 })));
+  await round(h, 1);
+  // Age the journal: 98 more fully filled batches like the first, for 1,980 recorded fills.
+  const journal = structuredClone(h.saved.at(-1)), template = journal.batches[0], orders = structuredClone(h.state.orders);
+  let oldest;
+  for (let copy = 0; copy < 98; copy += 1) {
+    const batch = structuredClone(template);
+    batch.batchId = randomUUID();
+    for (const row of batch.orders) {
+      const fill = journal.basketBook.fills[row.refId], order = structuredClone(h.state.orders[row.orderId]);
+      row.refId = randomUUID(); row.orderId = order.id = randomUUID();
+      orders[order.id] = order;
+      journal.basketBook.fills[row.refId] = { ...fill, at: new Date(Date.parse(fill.at) - (98 - copy) * 60_000).toISOString() };
+    }
+    oldest ??= batch;
+    journal.batches.unshift(batch);
+  }
+  assert.equal(Object.keys(journal.basketBook.fills).length, 1980);
+  h = harness({ ...options, initial: journal, state: { ...h.state, orders }, clock: h.now() });
+  for (let count = 2; count <= 4; count += 1) await round(h, count);
+  const stored = h.saved.at(-1);
+  assert.equal(stored.batches.flatMap(batch => batch.orders).filter(row => row.state === 'filled').length, 2040);
+  assert.ok(Object.keys(stored.basketBook.fills).length <= 1000, 'old records were released');
+  h = h.restart();
+  assert.equal((await refresh(h, oldest)).needsReconciliation, false);
+  const basket = (await snapshot(h)).baskets[0];
+  for (const row of basket.holdings) assert.equal(row.quantity, 0.2, row.symbol);
+  assert.equal(basket.netContributions, 400);
+  assert.equal((await review(h, { budget: 100 })).orders.length, 20);
+});
