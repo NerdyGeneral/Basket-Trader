@@ -1,0 +1,11 @@
+node_modules/
+# Built interface (always rebuilt by scripts/package-local.py)
+local/web/
+# Local records: order journal, baskets, observations
+local/data/
+# Downloaded portable runtime and packaged archives
+.runtime-cache/
+public/downloads/
+*.zip
+__pycache__/
+*.tsbuildinfo
