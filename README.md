@@ -177,6 +177,8 @@ Cash-only buying power is the default. A reserve leaves that amount out of the p
 
 In **My baskets**, choose the percentage of that basket's **available assigned shares** to sell. The app considers Robinhood's current sellable quantity, other baskets' assignments, and pending tracked sales. A 25% sale uses 25% of the basket's available shares in each held symbol, including a holding removed from the target mix. Target buy weights do not control the sale. Other baskets retain their assigned shares.
 
+Choose **Cash target** to enter an amount and set the share of gross sale proceeds to raise from each holding. For a $1,000 target, a 60% / 40% split aims for $600 from the first holding and $400 from the second. Sale weights total 100% and apply to this sale. The preview shows estimated shares and proceeds by holding. If a holding cannot cover its share, the preview shows the shortfall and keeps the other allocations as entered. The order review refreshes the available shares and prices before you confirm.
+
 **Local templates** retain the older symbol-based sale behavior: they refer to available holdings in the selected brokerage account rather than their own assigned shares. A template sale is blocked if any included symbol has shares assigned to a tracked basket; use My baskets or explicitly release the assignment first.
 
 Order quantities are rounded down to six decimal places even though ownership records retain up to eight. The app does not create short positions. Tiny quantities below the supported minimum are skipped with a warning; use Robinhood directly for special sell-all dust handling. Basket ownership does not choose broker tax lots.
