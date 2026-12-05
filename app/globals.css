@@ -2253,6 +2253,11 @@ input:focus,select:focus {
 .review-total>span {
   font-size: 12px;
 }
+.review-cash-target {
+  display: block;
+  margin-top: 4px;
+  font-size: 11px;
+}
 .review-total strong {
   font-size: 27px;
   font-weight: 500;

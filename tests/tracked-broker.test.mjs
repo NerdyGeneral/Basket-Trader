@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { BrokerService } from '../local/broker-service.mjs';
+import { AppError, BrokerService } from '../local/broker-service.mjs';
 
 // Only fake broker tools are used. No credentials or external accounts are read.
 const ACCOUNT = 'TRACKED-1234';
@@ -20,7 +20,11 @@ function harness({ initial, state: inputState = {}, clock: initialClock = 1_800_
       case 'get_equity_positions': return { data: { positions: structuredClone(state.positions), next: '' } };
       case 'get_equity_quotes': return { data: { results: args.symbols.map(symbol => ({ symbol, quote: quote(symbol) })) } };
       case 'get_equity_tradability': return { data: { results: args.symbols.map(symbol => ({ symbol, tradeable: true, state: 'active', fractional_tradability: 'tradable', account_type_tradabilities: [{ account_type: 'individual', account_type_tradability: 'tradable' }] })) } };
-      case 'review_equity_order': return { data: { ...structuredClone(args), quote_data: quote(args.symbol), market_data_disclosure: 'Broker-supplied review disclosure.', order_checks: {} } };
+      case 'review_equity_order': {
+        const quoteData = quote(args.symbol);
+        if (state.reviewBids?.[args.symbol] !== undefined) quoteData.bid_price = String(state.reviewBids[args.symbol]);
+        return { data: { ...structuredClone(args), quote_data: quoteData, market_data_disclosure: 'Broker-supplied review disclosure.', order_checks: {} } };
+      }
       case 'place_equity_order': {
         const order = { id: randomUUID(), symbol: args.symbol, side: args.side, state: 'queued', cumulative_quantity: '0.00000000', average_price: null };
         if (args.quantity !== undefined) order.quantity = args.quantity;
@@ -131,6 +135,44 @@ test('a basket sale includes assigned securities after all target items have bee
   assert.equal(batch.orders.length, 2);
   assert.equal(h.places().length, 2);
   assert.deepEqual(h.places().map(call => call.args.symbol), ['AAPL', 'MSFT']);
+});
+
+test('cash-target sales use fresh sellable shares and report the shortfall using broker review quotes', async () => {
+  const h = harness({ state: { positions: [position('AAPL', 10), position('MSFT', 9)] } });
+  await save(h);
+  await save(h, 'second', [{ symbol: 'AAPL', weight: 100 }]);
+  await assign(h, 'core', 'AAPL', 4);
+  await assign(h, 'core', 'MSFT', 7);
+  await assign(h, 'second', 'AAPL', 5);
+  assert.equal((await snapshot(h)).baskets[0].holdings[0].availableQuantity, 4);
+
+  h.state.positions[0] = position('AAPL', 10, 8);
+  h.state.prices = { AAPL: 125, MSFT: 80 };
+  h.state.reviewBids = { AAPL: 100, MSFT: 75 };
+  const plan = await review(h, { action: 'sell', sellTarget: 1000, sellWeights: [
+    { symbol: 'AAPL', weight: 60 }, { symbol: 'MSFT', weight: 40 },
+  ] });
+  assert.equal(plan.sellTarget, 1000);
+  assert.deepEqual(plan.orders.map(row => [row.symbol, row.quantity, row.estimatedAmount]), [
+    ['AAPL', '3', 300], ['MSFT', '5', 375],
+  ], 'the available shares cap applies only to AAPL and the remaining target is not moved to MSFT');
+  assert.equal(plan.total, 675);
+  assert.ok(plan.warnings.some(warning => warning.includes('$325.00')));
+  assert.equal(h.places().length, 0);
+
+  await submit(h, plan);
+  assert.deepEqual(h.places().map(({ args }) => [args.symbol, args.quantity]), [['AAPL', '3'], ['MSFT', '5']]);
+});
+
+test('cash-target sales reject unassigned symbols and mixed sale modes before broker review', async () => {
+  const h = harness({ state: { positions: [position('AAPL', 10), position('MSFT', 9)] } });
+  await save(h);
+  await assign(h, 'core', 'AAPL', 4);
+  const fields = { action: 'sell', sellTarget: 300 };
+  await assert.rejects(review(h, { ...fields, sellWeights: [{ symbol: 'MSFT', weight: 100 }] }), AppError);
+  await assert.rejects(review(h, { ...fields, sellWeights: [{ symbol: 'AAPL', weight: 100 }], sellPercent: 50 }), AppError);
+  assert.equal(h.calls.filter(call => call.name === 'review_equity_order').length, 0);
+  assert.equal(h.places().length, 0);
 });
 
 test('pending basket sales reserve owned shares even before the broker available balance updates', async () => {
