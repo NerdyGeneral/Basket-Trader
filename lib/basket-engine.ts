@@ -32,7 +32,7 @@ export type PlanResult = {
 
 const SYMBOL = /^[A-Z][A-Z0-9.-]{0,9}$/;
 const MAX_ITEMS = 20;
-const MAX_BUY_BUDGET = 100_000_000;
+const MAX_CASH_AMOUNT = 100_000_000;
 const MAX_SAFE = BigInt(Number.MAX_SAFE_INTEGER);
 const SHARE_SCALE = 1_000_000n;
 const usd = new Intl.NumberFormat("en-US", {
@@ -122,10 +122,10 @@ function apportion(units: number, weights: number[]): number[] {
 export function allocateBuy(items: BasketItem[], budget: number, minOrder = 1): PlanResult {
   const result = emptyPlan();
   result.errors.push(...validateItems(items, true));
-  if (!validNumber(budget) || budget <= 0 || budget > MAX_BUY_BUDGET) {
-    result.errors.push(`Enter a buying budget greater than $0 and at most ${money(MAX_BUY_BUDGET)}.`);
+  if (!validNumber(budget) || budget <= 0 || budget > MAX_CASH_AMOUNT) {
+    result.errors.push(`Enter a buying budget greater than $0 and at most ${money(MAX_CASH_AMOUNT)}.`);
   }
-  if (!validNumber(minOrder) || minOrder <= 0 || minOrder > MAX_BUY_BUDGET) {
+  if (!validNumber(minOrder) || minOrder <= 0 || minOrder > MAX_CASH_AMOUNT) {
     result.errors.push("The minimum order amount must be a finite positive dollar amount.");
   }
   if (result.errors.length) return result;
@@ -163,6 +163,45 @@ export function allocateBuy(items: BasketItem[], budget: number, minOrder = 1): 
   return result;
 }
 
+function saleHoldings(items: BasketItem[], holdings: Holding[], errors: string[], checkUnavailablePrices: boolean) {
+  const selected = new Set(items.map((item) => item.symbol));
+  const bySymbol = new Map<string, Holding>();
+  for (const [index, holding] of holdings.entries()) {
+    if (!holding || typeof holding !== "object" || typeof holding.symbol !== "string" || !SYMBOL.test(holding.symbol)) {
+      errors.push(`Holding ${index + 1} has an invalid stock symbol.`);
+      continue;
+    }
+    // Unrelated positions do not affect a sale from this basket.
+    if (!selected.has(holding.symbol)) continue;
+    if (bySymbol.has(holding.symbol)) {
+      errors.push(`${holding.symbol} has duplicate holdings. Refresh account positions before selling.`);
+      continue;
+    }
+    bySymbol.set(holding.symbol, holding);
+    if (!validNumber(holding.quantity) || holding.quantity < 0) {
+      errors.push(`${holding.symbol} has an invalid long-position quantity.`);
+    }
+    if (!validNumber(holding.availableQuantity) || holding.availableQuantity < 0) {
+      errors.push(`${holding.symbol} has an invalid sellable quantity.`);
+    } else if (validNumber(holding.quantity) && holding.availableQuantity > holding.quantity) {
+      errors.push(`${holding.symbol} has more sellable shares than held shares. Refresh account positions.`);
+    }
+    if ((checkUnavailablePrices || holding.availableQuantity > 0) && (!validNumber(holding.price) || holding.price <= 0)) {
+      errors.push(`${holding.symbol} needs a valid positive price before estimating a sale.`);
+    }
+  }
+  return bySymbol;
+}
+
+function estimateSale(microshares: bigint, price: ReturnType<typeof decimal>, minimum: ReturnType<typeof decimal>) {
+  const numerator = microshares * price.numerator;
+  const denominator = SHARE_SCALE * price.denominator;
+  return {
+    cents: (numerator * 200n + denominator) / (denominator * 2n),
+    meetsMinimum: numerator * minimum.denominator >= minimum.numerator * denominator,
+  };
+}
+
 /**
  * Sell the same percentage of every basket position's currently sellable shares.
  * Target allocation weights do not change sale quantities and need not total 100.
@@ -174,38 +213,13 @@ export function allocateSell(items: BasketItem[], holdings: Holding[], percent: 
   if (!validNumber(percent) || percent <= 0 || percent > 100) {
     result.errors.push("Enter a sale percentage greater than 0 and at most 100%.");
   }
-  if (!validNumber(minOrder) || minOrder <= 0 || minOrder > MAX_BUY_BUDGET) {
+  if (!validNumber(minOrder) || minOrder <= 0 || minOrder > MAX_CASH_AMOUNT) {
     result.errors.push("The minimum order amount must be a finite positive dollar amount.");
   }
   if (!Array.isArray(holdings)) result.errors.push("Holdings must be a list of positions.");
   if (result.errors.length) return result;
 
-  const selected = new Set(items.map((item) => item.symbol));
-  const bySymbol = new Map<string, Holding>();
-  for (const [index, holding] of holdings.entries()) {
-    if (!holding || typeof holding !== "object" || typeof holding.symbol !== "string" || !SYMBOL.test(holding.symbol)) {
-      result.errors.push(`Holding ${index + 1} has an invalid stock symbol.`);
-      continue;
-    }
-    // Unrelated positions do not affect a sale from this basket.
-    if (!selected.has(holding.symbol)) continue;
-    if (bySymbol.has(holding.symbol)) {
-      result.errors.push(`${holding.symbol} has duplicate holdings. Refresh account positions before selling.`);
-      continue;
-    }
-    bySymbol.set(holding.symbol, holding);
-    if (!validNumber(holding.quantity) || holding.quantity < 0) {
-      result.errors.push(`${holding.symbol} has an invalid long-position quantity.`);
-    }
-    if (!validNumber(holding.availableQuantity) || holding.availableQuantity < 0) {
-      result.errors.push(`${holding.symbol} has an invalid sellable quantity.`);
-    } else if (validNumber(holding.quantity) && holding.availableQuantity > holding.quantity) {
-      result.errors.push(`${holding.symbol} has more sellable shares than held shares. Refresh account positions.`);
-    }
-    if (!validNumber(holding.price) || holding.price <= 0) {
-      result.errors.push(`${holding.symbol} needs a valid positive price before estimating a sale.`);
-    }
-  }
+  const bySymbol = saleHoldings(items, holdings, result.errors, true);
   if (result.errors.length) return result;
 
   const fraction = decimal(percent);
@@ -231,17 +245,14 @@ export function allocateSell(items: BasketItem[], holdings: Holding[], percent: 
       continue;
     }
     // Every selected price passed the validation loop before planning begins.
-    const price = decimal(holding.price!);
-    const notionalNumerator = microshares * price.numerator;
-    const notionalDenominator = SHARE_SCALE * price.denominator;
-    const roundedCents = (notionalNumerator * 200n + notionalDenominator) / (notionalDenominator * 2n);
+    const { cents: roundedCents, meetsMinimum } = estimateSale(microshares, decimal(holding.price!), minimum);
     if (roundedCents > MAX_SAFE || budgetCents + Number(roundedCents) > Number.MAX_SAFE_INTEGER) {
       result.errors.push(`${item.symbol} has a sale value too large to represent safely.`);
       continue;
     }
     const amountCents = Number(roundedCents);
     budgetCents += amountCents;
-    if (notionalNumerator * minimum.denominator < minimum.numerator * notionalDenominator) {
+    if (!meetsMinimum) {
       result.warnings.push(`${item.symbol}: the estimated sale of ${money(amountCents / 100)} is below the ${money(minOrder)} minimum and is excluded.`);
       continue;
     }
@@ -261,6 +272,83 @@ export function allocateSell(items: BasketItem[], holdings: Holding[], percent: 
   result.budget = budgetCents / 100;
   result.total = totalCents / 100;
   result.residual = (budgetCents - totalCents) / 100;
+  if (result.orders.length === 0) result.errors.push("No sellable basket positions meet the minimum order amount.");
+  return result;
+}
+
+/** Split a cash target by sale weights and leave any unavailable proceeds unallocated. */
+export function allocateWeightedSell(items: BasketItem[], holdings: Holding[], target: number, minOrder = 1): PlanResult {
+  const result = emptyPlan();
+  result.errors.push(...validateItems(items, true));
+  if (!validNumber(target) || target <= 0 || target > MAX_CASH_AMOUNT) {
+    result.errors.push(`Enter a cash target greater than $0 and at most ${money(MAX_CASH_AMOUNT)}.`);
+  }
+  if (!validNumber(minOrder) || minOrder <= 0 || minOrder > MAX_CASH_AMOUNT) {
+    result.errors.push("The minimum order amount must be a finite positive dollar amount.");
+  }
+  if (!Array.isArray(holdings)) result.errors.push("Holdings must be a list of positions.");
+  if (result.errors.length) return result;
+
+  const targetCents = floorCents(target);
+  result.budget = targetCents / 100;
+  if (targetCents === 0) {
+    result.errors.push("The cash target must contain at least one whole cent.");
+    return result;
+  }
+  if (result.budget !== target) {
+    result.warnings.push(`The cash target was rounded down to ${money(result.budget)}.`);
+  }
+
+  const selected = items.filter((item) => item.weight > 0);
+  const bySymbol = saleHoldings(selected, holdings, result.errors, false);
+  if (result.errors.length) return result;
+
+  const slices = apportion(targetCents, selected.map((item) => item.weight));
+  const minimum = decimal(minOrder);
+  let totalCents = 0;
+  for (const [index, item] of selected.entries()) {
+    const { symbol, weight } = item;
+    const holding = bySymbol.get(symbol);
+    if (!holding || holding.availableQuantity === 0) {
+      result.warnings.push(`${symbol}: no shares are available to sell; this allocation remains unfilled.`);
+      continue;
+    }
+    const slice = slices[index];
+    const price = decimal(holding.price!);
+    const shares = decimal(holding.availableQuantity);
+    const requested = (BigInt(slice) * price.denominator * SHARE_SCALE) / (100n * price.numerator);
+    const available = (shares.numerator * SHARE_SCALE) / shares.denominator;
+    const capped = available < requested;
+    const microshares = capped ? available : requested;
+    if (microshares === 0n) {
+      result.warnings.push(`${symbol}: the sale is smaller than 0.000001 shares and is excluded.`);
+      continue;
+    }
+    const quantity = Number(microshares) / Number(SHARE_SCALE);
+    if (microshares > MAX_SAFE || BigInt(quantity.toFixed(6).replace(".", "")) !== microshares) {
+      result.errors.push(`${symbol} has a sale quantity too large to represent safely.`);
+      continue;
+    }
+
+    const { cents, meetsMinimum } = estimateSale(microshares, price, minimum);
+    const estimatedAmount = Number(cents) / 100;
+    if (!meetsMinimum) {
+      result.warnings.push(`${symbol}: the estimated sale of ${money(estimatedAmount)} is below the ${money(minOrder)} minimum and is excluded.`);
+      continue;
+    }
+    if (cents < BigInt(slice)) {
+      const reason = capped ? "Available shares limit" : "Share rounding reduces";
+      result.warnings.push(`${symbol}: ${reason} the ${money(slice / 100)} allocation to ${money(estimatedAmount)}.`);
+    }
+    result.orders.push({ symbol, side: "sell", quantity, estimatedAmount, weight });
+    totalCents += Number(cents);
+  }
+  if (result.errors.length) {
+    result.orders = [];
+    return result;
+  }
+  result.total = totalCents / 100;
+  result.residual = (targetCents - totalCents) / 100;
   if (result.orders.length === 0) result.errors.push("No sellable basket positions meet the minimum order amount.");
   return result;
 }

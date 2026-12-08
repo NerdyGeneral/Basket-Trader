@@ -90,6 +90,7 @@
 .tracked-budget-shortcuts>button { border:1px solid #294b67; border-radius:6px; background:#10283e; color:#a8cfea; padding:6px 10px; font-size:11px; }
 .tracked-budget-shortcuts>button:hover { background:#193a55; border-color:#4b83a8; }
 .tracked-margin { margin-top:14px; font-size:11px; color:#90abc5; }
+.tracked-sale { margin-top:20px; }
 .tracked-sale label { display:block; max-width:310px; font-size:12px; color:#aec4d8; }
 .tracked-sale p { font-size:11px; color:#8da9c1; line-height:1.8; }
 .tracked-plan { margin-top:22px; border:1px solid #233e58; border-radius:9px; background:#0b192b; padding:15px 18px; }
@@ -105,6 +106,21 @@
 .tracked-plan-total { border-top:1px solid #20364b; padding-top:14px; margin-top:15px; font-size:12px; color:#a4bfd5; }
 .tracked-plan-total strong { color:#e1f1ff; font-size:18px; font-weight:650; }
 .tracked-plan>p { font-size:10px; line-height:1.7; color:#afbea7; margin:10px 0 0; }
+.tracked-sale-weight-scroll { overflow-x:auto; margin:12px 0 0; }
+.tracked-sale-weights { width:100%; min-width:300px; border-collapse:collapse; font-size:11px; font-variant-numeric:tabular-nums; }
+.tracked-sale-weights th,.tracked-sale-weights td { padding:8px 7px; text-align:right; border-bottom:1px solid #20364b; }
+.tracked-sale-weights th:first-child { padding-left:0; text-align:left; }
+.tracked-sale-weights th:last-child,.tracked-sale-weights td:last-child { padding-right:0; }
+.tracked-sale-weights thead th { color:#90afc8; font-weight:500; }
+.tracked-sale-weights tbody th { color:#c0d7eb; overflow-wrap:anywhere; }
+.tracked-sale-weights small { display:block; margin-top:4px; color:#90afc8; font-size:10px; font-weight:400; }
+.tracked-sale-weight-input { display:inline-flex; align-items:center; gap:3px; width:70px; box-sizing:border-box; padding:6px; border:1px solid #294866; border-radius:6px; background:#081a2b; color:#a5bed5; }
+.tracked-sale-weight-input:focus-within { outline:2px solid #6bc9f3; outline-offset:2px; }
+.tracked-sale-weight-input input { appearance:textfield; min-width:0; width:100%; border:0; outline:0; background:none; color:#e0f0ff; font:inherit; text-align:right; }
+.tracked-sale-weight-input input::-webkit-inner-spin-button,.tracked-sale-weight-input input::-webkit-outer-spin-button { appearance:none; margin:0; }
+.tracked-sale-weight-total,.tracked-plan-shortfall { display:flex; justify-content:space-between; align-items:center; gap:10px; margin-top:10px; color:#a5bed5; font-size:11px; }
+.tracked-plan-shortfall { color:#e8c487; }
+.tracked-sale-warnings { margin:12px 0 0; padding-left:18px; color:#e8c487; font-size:11px; line-height:1.7; }
 .tracked-trade-actions { display:flex; align-items:center; justify-content:space-between; gap:15px; margin-top:19px; }
 .tracked-trade-actions p { display:flex; align-items:center; gap:7px; font-size:10px; line-height:1.7; color:#7e9cb7; margin:0; }
 .tracked-trade-actions p svg { flex-shrink:0; }
