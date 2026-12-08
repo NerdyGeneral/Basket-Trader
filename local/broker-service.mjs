@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { allocateBuy, allocateSell } from '../lib/basket-engine.ts';
+import { allocateBuy, allocateSell, allocateWeightedSell, money } from '../lib/basket-engine.ts';
 import { collectPerformance, normalizeEquityQuote, PerformanceError, recordPortfolioObservation, restorePerformanceHistory } from '../lib/performance-service.mjs';
 import { BasketBook, planBasketFunding } from '../lib/tracked-baskets.mjs';
 import { collectAnalytics, restoreAnalyticsState, recordCashFlow, removeCashFlow } from '../lib/portfolio-analytics.mjs';
@@ -577,12 +577,17 @@ export class BrokerService {
       tracked = saved.baskets.find(row => row.id === input.basketId && !row.archivedAt);
       if (!tracked || !tracked.accountNumber || tracked.accountNumber !== input.accountNumber) throw new AppError('Choose the account assigned to this tracked basket.', 409);
     }
-    let items = tracked && input.action === 'sell' ? [] : itemsInput(tracked ? tracked.items : input.items);
     const allocationMode = input.allocationMode ?? 'weights';
     if (!['weights', 'underweight'].includes(allocationMode) || (!tracked && allocationMode !== 'weights')) throw new AppError('Choose a supported allocation mode for this basket.');
     if (!['buy', 'sell'].includes(input.action)) throw new AppError('Choose Buy or Sell.');
     if (typeof input.useMargin !== 'boolean') throw new AppError('Choose whether to include available margin.');
-    if (input.action === 'buy') numberInput(input.budget, 'basket budget');
+    const cashTargetSale = input.sellTarget !== undefined || input.sellWeights !== undefined;
+    if (cashTargetSale && (input.action !== 'sell' || !tracked || input.sellPercent !== undefined)) {
+      throw new AppError('Choose Cash target or Percent of shares for a sale from My baskets.');
+    }
+    let items = cashTargetSale ? itemsInput(input.sellWeights) : tracked && input.action === 'sell' ? [] : itemsInput(tracked ? tracked.items : input.items);
+    if (cashTargetSale) numberInput(input.sellTarget, 'sale cash target');
+    else if (input.action === 'buy') numberInput(input.budget, 'basket budget');
     else numberInput(input.sellPercent, 'sale percentage', 100);
     const cashReserve = input.action === 'buy' ? numberInput(input.cashReserve ?? 0, 'unallocated buying-power amount') : 0;
     const account = await this.selectAccount(input.accountNumber, true);
@@ -594,7 +599,14 @@ export class BrokerService {
       if (full.issues.length) throw new AppError('Tracked shares differ from Robinhood holdings. Reconcile the quantities in My baskets before trading.', 409);
       snapshot = { ...full, holdings: data.holdings };
       trackedSnapshot = full.baskets.find(row => row.id === tracked?.id);
-      if (tracked && input.action === 'sell') items = itemsInput(trackedSnapshot.holdings.filter(row => row.quantity > 0).map(row => ({ symbol: row.symbol, weight: row.targetWeight ?? 0 })));
+      if (tracked && (full.revision !== input.expectedBasketRevision || !trackedSnapshot)) throw new AppError('The saved baskets changed. Update your baskets and prepare a new review.', 409);
+      if (tracked && input.action === 'sell') {
+        const held = trackedSnapshot.holdings.filter(row => row.quantity > 0);
+        if (cashTargetSale) {
+          const heldSymbols = new Set(held.map(row => row.symbol));
+          if (items.some(item => !heldSymbols.has(item.symbol))) throw new AppError('Sale weights can only include shares assigned to this basket.', 422);
+        } else items = itemsInput(held.map(row => ({ symbol: row.symbol, weight: row.targetWeight ?? 0 })));
+      }
       if (!tracked && input.action === 'sell' && full.baskets.some(row => row.holdings.some(holding => holding.quantity > 0 && items.some(item => item.symbol === holding.symbol)))) throw new AppError('Some shares in this sale belong to tracked baskets. Sell from My baskets, or explicitly unassign those shares first.', 409);
     } else snapshot = await this.snapshot({ accountNumber: input.accountNumber, symbols: items.map(i => i.symbol) }, { checkedAccount: account });
     if (input.action === 'buy' && (snapshot.currency !== 'USD' || !Number.isFinite(snapshot.buyingPower) || !Number.isFinite(snapshot.cashBuyingPower))) {
@@ -606,9 +618,10 @@ export class BrokerService {
     const openBuys = input.action === 'buy' ? pendingBuyAmounts(this.pendingOrders(input.accountNumber, tracked?.id).filter(row => row.basketId === tracked?.id)) : {};
     let plan;
     try {
-      plan = input.action === 'buy'
-        ? (tracked ? planBasketFunding({ items, holdings: trackedSnapshot.holdings, budget: input.budget, mode: allocationMode, cashReserve, buyingPower: funds, pendingBuys: openBuys }) : allocateBuy(items, input.budget))
-        : allocateSell(items, tracked ? trackedSnapshot.holdings : snapshot.holdings, input.sellPercent);
+      if (cashTargetSale) plan = allocateWeightedSell(items, trackedSnapshot.holdings, input.sellTarget);
+      else if (input.action === 'sell') plan = allocateSell(items, tracked ? trackedSnapshot.holdings : snapshot.holdings, input.sellPercent);
+      else if (tracked) plan = planBasketFunding({ items, holdings: trackedSnapshot.holdings, budget: input.budget, mode: allocationMode, cashReserve, buyingPower: funds, pendingBuys: openBuys });
+      else plan = allocateBuy(items, input.budget);
     } catch (error) { throw this.bookError(error); }
     if (plan.errors.length) throw new AppError(plan.errors.join(' '), 422);
     if (!plan.orders.length) throw new AppError('This basket contains no eligible orders of at least $1.', 422);
@@ -631,13 +644,27 @@ export class BrokerService {
       orders.push({ ...args, estimatedAmount: row.side === 'buy' ? row.dollarAmount : row.quantity * executionPrice, market_data_disclosure: reviewed.market_data_disclosure, order_checks: reviewed.order_checks, ref_id: randomUUID() });
     }
     const reviewId = randomUUID();
-    const review = { reviewId, accountNumber: input.accountNumber, accountLabel: accountLabel(account), ...(tracked ? { basketId: tracked.id, basketName: tracked.name, basketRevision: this.book.list().revision, allocationMode } : {}), useMargin: input.useMargin, cashReserve, action: input.action, expiresAt: new Date(this.now() + 180_000).toISOString(), orders, total: orders.reduce((sum, row) => sum + row.estimatedAmount, 0), warnings: [...plan.warnings, ...(input.action === 'sell' ? [tracked ? 'This sale uses available shares assigned to this basket. Basket ownership does not select broker tax lots.' : 'Sales use available shares of these symbols in the selected account, including shares bought outside this template.'] : []), ...(cashReserve > 0 ? [`Leave at least $${cashReserve.toFixed(2)} of selected buying power unallocated, checked before each order.`] : []), 'Market prices can change. Orders are submitted separately and can have different outcomes. Fees may apply.'], state: 'reviewed' };
+    const total = orders.reduce((sum, row) => sum + row.estimatedAmount, 0);
+    const warnings = [...plan.warnings];
+    if (cashTargetSale) {
+      const shortfallCents = Math.round(plan.budget * 100) - Math.round(total * 100);
+      if (shortfallCents > 0) warnings.push(`Estimated proceeds are ${money(shortfallCents / 100)} below the cash target.`);
+    }
+    if (input.action === 'sell') warnings.push(tracked ? 'This sale uses available shares assigned to this basket. Basket ownership does not select broker tax lots.' : 'Sales use available shares of these symbols in the selected account, including shares bought outside this template.');
+    if (cashReserve > 0) warnings.push(`Leave at least $${cashReserve.toFixed(2)} of selected buying power unallocated, checked before each order.`);
+    warnings.push('Market prices can change. Orders are submitted separately and can have different outcomes. Fees may apply.');
+    const review = {
+      reviewId, accountNumber: input.accountNumber, accountLabel: accountLabel(account),
+      ...(tracked ? { basketId: tracked.id, basketName: tracked.name, basketRevision: input.expectedBasketRevision, allocationMode } : {}),
+      useMargin: input.useMargin, cashReserve, action: input.action, expiresAt: new Date(this.now() + 180_000).toISOString(),
+      orders, total, warnings, state: 'reviewed',
+    };
     for (const [id, old] of this.reviews) if (Date.parse(old.expiresAt) < this.now() && !old.batchId) this.reviews.delete(id);
     if ([...this.reviews.values()].filter(row => row.state === 'reviewed' && !row.batchId).length >= 100) throw new AppError('Too many open reviews. Wait for older reviews to expire before preparing another basket.', 429);
     this.reviews.set(reviewId, review);
     try { await this.saveJournal(); }
     catch (error) { this.reviews.delete(reviewId); throw error; }
-    return { reviewId, expiresAt: review.expiresAt, orders: orders.map(({ account_number, ...row }) => row), total: review.total, warnings: review.warnings, accountLabel: review.accountLabel, ...(tracked ? { basketId: tracked.id, basketName: tracked.name } : {}) };
+    return { reviewId, expiresAt: review.expiresAt, orders: orders.map(({ account_number, ...row }) => row), total, warnings, accountLabel: review.accountLabel, ...(tracked ? { basketId: tracked.id, basketName: tracked.name } : {}), ...(cashTargetSale ? { sellTarget: plan.budget } : {}) };
   }
   async saveJournal() {
     if (this.persistState) await this.persistState(this.exportState());

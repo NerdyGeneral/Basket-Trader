@@ -3,12 +3,18 @@ setlocal
 title Basket Studio - Local server
 cd /d "%~dp0"
 if not exist "local\server.mjs" (
-  echo Extract the entire Basket Studio ZIP before starting the app.
+  echo Required app files are missing. Extract the entire Basket-Studio-Windows.zip.
+  echo Download the Windows app from https://github.com/NerdyGeneral/Basket-Trader/releases/latest
   pause
   exit /b 1
 )
 if not exist "local\web\index.html" (
-  echo The interface files are missing. Extract a fresh, complete copy of the ZIP.
+  echo The app interface has not been built in this folder.
+  echo Download Basket-Studio-Windows.zip from:
+  echo https://github.com/NerdyGeneral/Basket-Trader/releases/latest
+  echo If you extracted a release, use the launcher in the main Basket-Studio folder.
+  echo The GitHub source ZIP and the source subfolder require a developer build.
+  echo Developers: run npm ci, then npm run build, then start again.
   pause
   exit /b 1
 )
@@ -17,7 +23,8 @@ if exist "%BASKET_NODE%" goto check_version
 where node >nul 2>nul
 if errorlevel 1 (
   echo This folder does not include the portable runtime.
-  echo Download Basket-Studio-Windows.zip and extract the entire archive,
+  echo Download and extract Basket-Studio-Windows.zip from:
+  echo https://github.com/NerdyGeneral/Basket-Trader/releases/latest
   echo or install Node.js 22.13 or newer from https://nodejs.org.
   pause
   exit /b 1

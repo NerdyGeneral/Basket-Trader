@@ -1,5 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from 'node:crypto';
-import { networkMessage } from './network-diagnostics.mjs';
+import { networkMessage, networkReason, safeNetworkReason } from './network-diagnostics.mjs';
 
 // Official endpoint documented at robinhood.com/us/en/support/articles/onboarding-an-external-agent/.
 const MCP_URL = 'https://agent.robinhood.com/mcp/trading';
@@ -17,12 +17,13 @@ const OAUTH_SCOPE_TOKEN = /^[\x21\x23-\x5B\x5D-\x7E]{1,255}$/;
 const SECRET_KEY = /^(?:access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|code[_-]?verifier|authorization|password)$/i;
 
 export class RobinhoodMCPError extends Error {
-  constructor(message, code, { status, uncertain = false } = {}) {
+  constructor(message, code, { status, uncertain = false, transportReason } = {}) {
     super(message);
     this.name = 'RobinhoodMCPError';
     this.code = code;
     if (status !== undefined) this.status = status;
     this.uncertain = uncertain;
+    if (safeNetworkReason(transportReason)) this.transportReason = transportReason;
   }
 }
 
@@ -420,7 +421,7 @@ export class RobinhoodMCP {
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     timer.unref?.();
     try {
-      if (controller.signal.aborted) throw fail(networkMessage(stage, null, true), 'TIMEOUT');
+      if (controller.signal.aborted) throw fail(networkMessage(stage, null, true), 'TIMEOUT', { transportReason: 'request timed out or was aborted' });
       // This marks entry into the fetch adapter, not proof of network delivery.
       // An opaque adapter failure after this point remains an uncertain write.
       onDispatch?.();
@@ -433,8 +434,8 @@ export class RobinhoodMCP {
       return await consume(response, controller.signal);
     } catch (error) {
       if (error instanceof RobinhoodMCPError) throw error;
-      if (controller.signal.aborted) throw fail(networkMessage(stage, null, true), 'TIMEOUT');
-      throw fail(networkMessage(stage, error), 'NETWORK');
+      if (controller.signal.aborted) throw fail(networkMessage(stage, null, true), 'TIMEOUT', { transportReason: 'request timed out or was aborted' });
+      throw fail(networkMessage(stage, error), 'NETWORK', { transportReason: networkReason(error) });
     } finally { clearTimeout(timer); parentSignal?.removeEventListener('abort', abortWithParent); }
   }
 
@@ -625,16 +626,21 @@ export class RobinhoodMCP {
     this.#current(auth.generation);
     this.#secrets.add(code);
     let tokenStored = false;
+    let callbackStage = 'token_exchange';
     try {
       const token = await this.#tokenRequest({ grant_type: 'authorization_code', code, redirect_uri: auth.redirectUri, code_verifier: auth.verifier });
       this.#current(auth.generation);
       await this.#storeToken(token);
       tokenStored = true;
+      callbackStage = 'mcp_setup';
       await this.#initialize(auth.generation);
       this.#current(auth.generation);
       this.#ready = true;
       await this.#checkpoint();
     } catch (error) {
+      // Keep only fixed stage/reason metadata for the callback UI and console.
+      // Raw provider errors, authorization codes and tokens are never attached.
+      if (error instanceof RobinhoodMCPError) error.callbackStage = callbackStage;
       if (auth.generation === this.#generation && !this.#persistenceFailed) {
         const transientSetup = tokenStored && !!this.#tokens &&
           (['NETWORK', 'TIMEOUT'].includes(error.code) ||

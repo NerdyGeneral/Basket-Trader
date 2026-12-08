@@ -69,6 +69,7 @@ class PackageTests(unittest.TestCase):
         (self.root / 'local/data').mkdir()
         (self.root / 'local/data/order-journal.json').write_text('{"private":"financial-record"}')
         (self.root / '.env').write_text('PRIVATE_TOKEN=fixture')
+        (self.root / 'connection-diagnostics.txt').write_text('private-local-diagnostic')
         (self.root / 'tests').mkdir(exist_ok=True)
         (self.root / 'tests/local-server.test.mjs').write_text('// fixture test')
         output = packager.package(self.root / 'output.zip')
@@ -76,9 +77,15 @@ class PackageTests(unittest.TestCase):
             self.assertIsNone(archive.testzip())
             names = archive.namelist()
             self.assertIn('Basket-Studio/source/postcss.config.mjs', names)
-            self.assertFalse(any('/local/data/' in name or '.env' in name for name in names))
+            self.assertIn('Basket-Studio/diagnose-windows.cmd', names)
+            self.assertIn('Basket-Studio/local/diagnose-connection.mjs', names)
+            self.assertFalse(any('/local/data/' in name or '.env' in name
+                                 or name.endswith('connection-diagnostics.txt') for name in names))
             metadata = json.loads(archive.read('Basket-Studio/PACKAGE-INFO.json'))
             self.assertEqual(metadata['application_version'], 'test-version')
+            instructions = archive.read('Basket-Studio/START-HERE.txt').decode('utf-8')
+            self.assertIn('Version: ' + metadata['application_version'], instructions)
+            self.assertIn('https://github.com/NerdyGeneral/Basket-Trader/releases/latest', instructions)
             for path, expected in metadata['web_assets'].items():
                 self.assertEqual(packager.digest(archive.read('Basket-Studio/local/web/' + path)), expected)
             for path, expected in metadata['source_files'].items():

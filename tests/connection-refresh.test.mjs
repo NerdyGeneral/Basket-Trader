@@ -108,6 +108,10 @@ test('callback notices use fixed public text for expected and unrecognized retur
   assert.match(connectionCallbackMessage('state_mismatch'), /could not be verified/);
   assert.match(connectionCallbackMessage('sign_in_required'), /Sign in to your workspace/);
   assert.match(connectionCallbackMessage('busy'), /already in progress/);
+  assert.match(connectionCallbackMessage('token_exchange_network'), /authorization service.*diagnose-windows\.cmd/);
+  assert.match(connectionCallbackMessage('token_exchange_http'), /authorization service reported an HTTP error/);
+  assert.match(connectionCallbackMessage('token_exchange_failed'), /authorization exchange could not be completed safely/);
+  assert.match(connectionCallbackMessage('mcp_setup_failed'), /could not finish setting up the trading connection/);
   const fallback = connectionCallbackMessage('connection_failed');
   for (const value of ['__proto__', 'constructor', '<script>private code</script>', 'private-token']) {
     assert.equal(connectionCallbackMessage(value), fallback);
