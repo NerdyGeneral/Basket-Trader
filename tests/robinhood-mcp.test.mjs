@@ -1001,9 +1001,61 @@ test('registration transport failures identify registration rather than callback
 });
 test('connection probe uses only public unauthenticated endpoints and fixed output',async()=>{
  const {checkConnection}=await import('../local/diagnose-connection.mjs');const calls=[];
- const rows=await checkConnection(async(url,init)=>{calls.push({url,init});if(url===BROKER)return new Response(null,{status:401,headers:{'WWW-Authenticate':'secret-looking-value'}});throw new TypeError('secret failure',{cause:Object.assign(new Error('secret'),{code:'ENOTFOUND'})});});
- assert.deepEqual(calls.map(c=>c.url),[BROKER,RESOURCE]);assert.equal(JSON.parse(calls[0].init.body).method,'initialize');assert.ok(calls.every(c=>!new Headers(c.init.headers).has('authorization')&&c.init.redirect==='manual'));assert.match(rows[0],/HTTP 401/);assert.match(rows[1],/DNS lookup failed/);assert.doesNotMatch(rows.join(' '),/secret/);
+ const rows=await checkConnection(async(url,init)=>{calls.push({url,init});if(url===BROKER)return new Response(null,{status:401,headers:{'WWW-Authenticate':'secret-looking-value'}});if(url==='https://api.robinhood.com/')return new Response(null,{status:405});throw new TypeError('secret failure',{cause:Object.assign(new Error('secret'),{code:'ENOTFOUND'})});});
+ assert.deepEqual(calls.map(c=>c.url),[BROKER,RESOURCE,AS,'https://api.robinhood.com/']);assert.equal(JSON.parse(calls[0].init.body).method,'initialize');assert.ok(calls.every(c=>!new Headers(c.init.headers).has('authorization')&&!new Headers(c.init.headers).has('cookie')&&c.init.redirect==='manual'));assert.match(rows[0],/HTTP 401/);assert.match(rows[1],/DNS lookup failed/);assert.match(rows[2],/DNS lookup failed/);assert.match(rows[3],/HTTP 405.*reachability only/);assert.equal(calls[3].init.method,'HEAD');assert.equal(calls[3].init.body,undefined);assert.ok(!calls.some(c=>c.url===TOKEN||c.url===REG));assert.doesNotMatch(rows.join(' '),/secret/);
 });
 test('network diagnostics refuse arbitrary codes and cycles',async()=>{
  const {networkReason}=await import('../local/network-diagnostics.mjs');assert.equal(networkReason({code:'token-value',message:'private error'}),'unclassified transport failure');const cyclic={};cyclic.cause=cyclic;assert.equal(networkReason(cyclic),'unclassified transport failure');
+});
+
+test('a failed callback token exchange retains its fixed stage and safe transport cause without replay', async () => {
+  const { oauthCallbackResult } = await import('../lib/oauth-callback.mjs');
+  const { callbackDiagnostic } = await import('../local/network-diagnostics.mjs');
+  const f = fixture({ tokenHandler() {
+    throw new TypeError(`private provider message ${CODE}`, {
+      cause: Object.assign(new Error(`private proxy ${CLIENT_SECRET}`), { code: 'UNABLE_TO_VERIFY_LEAF_SIGNATURE' }),
+    });
+  } });
+  const error = await f.connect().catch(error => error);
+  assert.equal(error.code, 'NETWORK');
+  assert.equal(error.callbackStage, 'token_exchange');
+  assert.equal(oauthCallbackResult(error), 'token_exchange_network');
+  assert.equal(callbackDiagnostic(error), 'Robinhood authorization exchange failed: certificate chain not trusted (UNABLE_TO_VERIFY_LEAF_SIGNATURE).');
+  for (const secret of [CODE, CLIENT_SECRET, 'private provider message', 'private proxy']) {
+    assert.ok(!`${error.message} ${JSON.stringify(error)} ${callbackDiagnostic(error)}`.includes(secret));
+  }
+  assert.equal(f.calls.filter(call => call.url === TOKEN).length, 1);
+  assert.equal(f.calls.filter(call => call.url === BROKER && call.headers.has('Authorization')).length, 0);
+  assert.equal(f.client.exportState().tokens, null);
+});
+
+test('callback HTTP failures identify token exchange without exposing the provider response', async () => {
+  const { oauthCallbackResult } = await import('../lib/oauth-callback.mjs');
+  const { callbackDiagnostic } = await import('../local/network-diagnostics.mjs');
+  const f = fixture({ tokenHandler: () => json({ error: 'invalid_grant', error_description: CODE }, 400) });
+  const error = await f.connect().catch(error => error);
+  assert.equal(error.callbackStage, 'token_exchange');
+  assert.equal(oauthCallbackResult(error), 'token_exchange_http');
+  assert.equal(callbackDiagnostic(error), 'Robinhood authorization exchange failed: HTTP 400.');
+  assert.ok(!`${error.message} ${JSON.stringify(error)}`.includes(CODE));
+  assert.equal(f.calls.filter(call => call.url === TOKEN).length, 1);
+  assert.equal(f.client.connected(), false);
+});
+
+test('a permanent post-authorization protocol failure is labeled as trading-session setup', async () => {
+  const { oauthCallbackResult } = await import('../lib/oauth-callback.mjs');
+  const { callbackDiagnostic } = await import('../local/network-diagnostics.mjs');
+  const f = fixture({ intercept({ url, headers, body }) {
+    if (url === BROKER && headers.has('Authorization') && body.method === 'initialize') {
+      return json({ jsonrpc: '2.0', id: body.id, result: { protocolVersion: 'unsupported-fixture-version' } });
+    }
+  } });
+  const error = await f.connect().catch(error => error);
+  assert.equal(error.code, 'UNSUPPORTED_PROTOCOL');
+  assert.equal(error.callbackStage, 'mcp_setup');
+  assert.equal(oauthCallbackResult(error), 'mcp_setup_failed');
+  assert.equal(callbackDiagnostic(error), 'Robinhood trading-session setup failed: the service selected an unsupported protocol version.');
+  assert.equal(f.calls.filter(call => call.url === TOKEN).length, 1);
+  assert.equal(f.calls.filter(call => call.body?.method === 'tools/call').length, 0);
+  assert.equal(f.client.exportState().tokens, null);
 });

@@ -213,9 +213,14 @@ test('console stops close incomplete requests and preserve saved baskets through
   const origin = 'http://127.0.0.1:4179';
   let saved;
   try {
-    // SIGTERM and SIGINT here exercise Node's signal handlers on the available
-    // Linux host. Native Windows console signals were not executed here.
-    for (const action of ['SIGTERM', 'SIGINT', 'stdin']) await t.test(action, async () => {
+    // Node's child.kill(SIGINT/SIGTERM) forcibly terminates Windows processes;
+    // it does not simulate console Ctrl+C. Test graceful stdin/API shutdown on
+    // Windows and retain the real signal-handler checks on POSIX platforms.
+    // https://nodejs.org/api/process.html#signal-events
+    for (const action of ['SIGTERM', 'SIGINT', 'stdin']) await t.test(action, {
+      skip: process.platform === 'win32' && action !== 'stdin'
+        ? 'Windows child.kill cannot deliver a graceful console signal; stdin and HTTP shutdown remain covered.' : false,
+    }, async () => {
       const child = spawn(process.execPath, ['--experimental-strip-types', 'local/server.mjs'], { cwd: root, stdio: ['pipe', 'pipe', 'pipe'] });
       let held;
       try {

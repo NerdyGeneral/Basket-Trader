@@ -1,0 +1,266 @@
+name: Windows portable release
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+    paths: [lib/app-version.mjs]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: basket-windows-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    name: Test packaged application on Windows
+    runs-on: windows-2025
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+      source_sha: ${{ steps.release.outputs.source_sha }}
+    steps:
+      - name: Initialize temporary release directories
+        shell: pwsh
+        run: |
+          # runner.temp cannot be referenced in jobs.<job>.env.
+          $basketPaths = @{
+            BASKET_RELEASE_DIR = 'basket-windows-release'
+            BASKET_RUNTIME_DIR = 'basket-windows-runtime'
+            BASKET_EXTRACT_DIR = 'basket-windows-extracted'
+          }
+          foreach ($entry in $basketPaths.GetEnumerator()) {
+            "$($entry.Key)=$(Join-Path $env:RUNNER_TEMP $entry.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
+      # Action commit pins verified against their official GitHub release tags.
+      - name: Check out the exact event commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+
+      - name: Read the release version and pinned runtime
+        id: release
+        shell: python
+        run: |
+          import importlib.util, os, pathlib, re, subprocess
+          root = pathlib.Path.cwd()
+          text = (root / 'lib/app-version.mjs').read_text(encoding='utf-8')
+          match = re.search(r"\bAPP_VERSION\s*=\s*['\"]([0-9]+(?:\.[0-9]+){3})['\"]", text)
+          if not match:
+              raise SystemExit('APP_VERSION must contain a four-part numeric release version.')
+          spec = importlib.util.spec_from_file_location('node_release', root / 'scripts/fetch-windows-runtime.py')
+          runtime = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(runtime)
+          source_sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True).strip()
+          if source_sha != os.environ['GITHUB_SHA']:
+              raise SystemExit('The checked-out commit does not match this workflow event.')
+          with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as output:
+              output.write(f'version={match.group(1)}\nnode={runtime.VERSION}\nsource_sha={source_sha}\n')
+
+      - name: Set up the pinned Node.js version
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ steps.release.outputs.node }}
+          cache: npm
+          package-manager-cache: false
+
+      - name: Install locked build dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Run the application tests on Windows
+        run: npm test
+
+      - name: Check TypeScript
+        run: npx tsc --noEmit
+
+      - name: Run package integrity regression tests
+        run: python -m unittest discover -s tests -p test_local_package.py -v
+
+      - name: Download and verify the official Windows runtime
+        run: python scripts/fetch-windows-runtime.py --output "$env:BASKET_RUNTIME_DIR"
+
+      - name: Build this commit and package the portable application
+        run: python scripts/package-local.py --windows-runtime "$env:BASKET_RUNTIME_DIR" --windows-output "$env:BASKET_RELEASE_DIR/Basket-Studio-Windows.zip"
+
+      - name: Extract the release archive into a clean directory
+        shell: python
+        run: |
+          import os, pathlib, zipfile
+          destination = pathlib.Path(os.environ['BASKET_EXTRACT_DIR'])
+          destination.mkdir(parents=True, exist_ok=False)
+          archive = pathlib.Path(os.environ['BASKET_RELEASE_DIR']) / 'Basket-Studio-Windows.zip'
+          with zipfile.ZipFile(archive) as bundle:
+              for name in bundle.namelist():
+                  path = pathlib.PurePosixPath(name)
+                  if path.is_absolute() or '..' in path.parts or '\\' in name or ':' in name or path.parts[0] != 'Basket-Studio':
+                      raise SystemExit('Unexpected path in the portable archive.')
+              bundle.extractall(destination)
+
+      - name: Verify the extracted Windows application without broker login
+        env:
+          BASKET_EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        run: node scripts/windows-release-smoke.mjs "$env:BASKET_EXTRACT_DIR/Basket-Studio" "$env:BASKET_EXPECTED_VERSION"
+
+      - name: Record the checksums and qualified commit
+        env:
+          BASKET_EXPECTED_VERSION: ${{ steps.release.outputs.version }}
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib
+          root = pathlib.Path(os.environ['BASKET_RELEASE_DIR'])
+          archive = root / 'Basket-Studio-Windows.zip'
+          digest = hashlib.file_digest(archive.open('rb'), 'sha256').hexdigest()
+          (root / 'SHA256SUMS').write_text(f'{digest}  {archive.name}\n', encoding='utf-8')
+          manifest = {
+              'version': os.environ['BASKET_EXPECTED_VERSION'],
+              'source_sha': os.environ['GITHUB_SHA'],
+              'archive': archive.name,
+              'sha256': digest,
+              'runner_os': os.environ['RUNNER_OS'],
+              'run_id': os.environ['GITHUB_RUN_ID'],
+              'native_windows_checks_passed': True,
+              'broker_login_or_trades_performed': False,
+          }
+          (root / 'release-manifest.json').write_text(json.dumps(manifest, indent=2) + '\n', encoding='utf-8')
+
+      - name: Preserve the qualified release assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: basket-windows-${{ github.sha }}
+          path: |
+            ${{ env.BASKET_RELEASE_DIR }}/Basket-Studio-Windows.zip
+            ${{ env.BASKET_RELEASE_DIR }}/SHA256SUMS
+            ${{ env.BASKET_RELEASE_DIR }}/release-manifest.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
+
+  publish:
+    name: Publish the qualified Windows release
+    needs: windows
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      # This job never checks out or executes application/build code with its
+      # write token. It only validates and uploads the previous job's artifacts.
+      - name: Download this run's qualified assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: basket-windows-${{ github.sha }}
+          path: release-assets
+
+      - name: Create a new versioned release without replacing old releases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASKET_EXPECTED_VERSION: ${{ needs.windows.outputs.version }}
+          BASKET_SOURCE_SHA: ${{ needs.windows.outputs.source_sha }}
+        shell: python
+        run: |
+          import hashlib, json, os, pathlib, re, urllib.error, urllib.parse, urllib.request
+
+          root = pathlib.Path('release-assets')
+          archive = root / 'Basket-Studio-Windows.zip'
+          checksum = root / 'SHA256SUMS'
+          manifest = json.loads((root / 'release-manifest.json').read_text(encoding='utf-8'))
+          version = os.environ['BASKET_EXPECTED_VERSION']
+          commit = os.environ['BASKET_SOURCE_SHA']
+          repository = os.environ['GITHUB_REPOSITORY']
+          if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){3}', version):
+              raise SystemExit('Invalid release version.')
+          if not re.fullmatch(r'[0-9a-f]{40}', commit) or commit != os.environ['GITHUB_SHA']:
+              raise SystemExit('Release commit does not match this workflow.')
+          digest = hashlib.file_digest(archive.open('rb'), 'sha256').hexdigest()
+          if (manifest.get('version') != version or manifest.get('source_sha') != commit
+                  or manifest.get('archive') != archive.name or manifest.get('sha256') != digest
+                  or manifest.get('runner_os') != 'Windows'
+                  or manifest.get('run_id') != os.environ['GITHUB_RUN_ID']
+                  or manifest.get('native_windows_checks_passed') is not True
+                  or manifest.get('broker_login_or_trades_performed') is not False
+                  or checksum.read_text(encoding='utf-8') != f'{digest}  {archive.name}\n'):
+              raise SystemExit('The release artifacts failed provenance or checksum validation.')
+
+          headers = {
+              'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2026-03-10',
+              'User-Agent': 'Basket-Studio-Windows-release',
+          }
+          base = f'https://api.github.com/repos/{repository}'
+          def api(url, method='GET', body=None, allow_missing=False, content_type='application/json'):
+              parsed_url = urllib.parse.urlsplit(url)
+              if (parsed_url.scheme != 'https' or parsed_url.username or parsed_url.password
+                      or parsed_url.hostname not in {'api.github.com', 'uploads.github.com'}):
+                  raise SystemExit('Unexpected GitHub API host.')
+              data = body if isinstance(body, bytes) else (json.dumps(body).encode('utf-8') if body is not None else None)
+              request = urllib.request.Request(url, data=data, method=method, headers={**headers, 'Content-Type': content_type})
+              try:
+                  with urllib.request.urlopen(request, timeout=120) as response:
+                      return json.load(response)
+              except urllib.error.HTTPError as error:
+                  if allow_missing and error.code == 404:
+                      return None
+                  raise SystemExit(f'GitHub {method} request failed (HTTP {error.code}); existing releases were not replaced.')
+
+          tag = 'v' + version
+          # Listing includes drafts visible to this token; check those as well
+          # as tags so an interrupted publication is never silently overwritten.
+          page = 1
+          while True:
+              releases = api(f'{base}/releases?per_page=100&page={page}')
+              if any(release.get('tag_name') == tag for release in releases):
+                  raise SystemExit(f'Release {tag} already exists. Choose a new APP_VERSION; no release was changed.')
+              if len(releases) < 100:
+                  break
+              page += 1
+          if api(f'{base}/git/ref/tags/{urllib.parse.quote(tag, safe="")}', allow_missing=True) is not None:
+              raise SystemExit(f'Tag {tag} already exists. Choose a new APP_VERSION; no tag was changed.')
+
+          notes = (
+              f'Portable Windows x64 build of Basket Studio {version}.\n\n'
+              'Extract the entire Basket-Studio-Windows.zip archive and run start-windows.cmd. '
+              'The verified official Node.js runtime is included. Preserve your existing local/data/order-journal.json when upgrading.\n\n'
+              f'Built from commit {commit}. Native Windows application tests, packaging checks, '
+              'extracted interface delivery, safe offline diagnostics, and graceful shutdown passed. '
+              'Broker sign-in and live trading were not performed by this workflow.\n\n'
+              f'Archive SHA-256: {digest}\n'
+          )
+          release = api(f'{base}/releases', 'POST', {
+              'tag_name': tag, 'target_commitish': commit,
+              'name': f'Basket Studio {version} — Windows x64',
+              'body': notes, 'draft': True, 'prerelease': False,
+          })
+          upload_url = release['upload_url'].split('{', 1)[0]
+          for path, mime in [(archive, 'application/zip'), (checksum, 'text/plain')]:
+              asset = api(upload_url + '?' + urllib.parse.urlencode({'name': path.name}),
+                          'POST', path.read_bytes(), content_type=mime)
+              if asset.get('state') != 'uploaded' or asset.get('size') != path.stat().st_size:
+                  raise SystemExit('Asset upload verification failed. The new release remains a draft.')
+              asset_digest = asset.get('digest')
+              if asset_digest and asset_digest != 'sha256:' + hashlib.sha256(path.read_bytes()).hexdigest():
+                  raise SystemExit('GitHub asset digest differs. The new release remains a draft.')
+          assets = api(f'{base}/releases/{release["id"]}/assets')
+          if (len(assets) != 2 or {asset.get('name') for asset in assets} != {archive.name, checksum.name}
+                  or any(asset.get('state') != 'uploaded' for asset in assets)):
+              raise SystemExit('The new release does not have both verified attachments. It remains a draft.')
+          published = api(f'{base}/releases/{release["id"]}', 'PATCH', {'draft': False, 'make_latest': 'true'})
+          if published.get('draft') or published.get('tag_name') != tag:
+              raise SystemExit('GitHub did not confirm the expected published release.')
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as summary:
+              summary.write(f'## Windows release published\n\n[{tag}]({published["html_url"]})\n\nCommit: `{commit}`\n\nSHA-256: `{digest}`\n')
+          print(published['html_url'])

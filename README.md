@@ -1,20 +1,24 @@
-# Connection maintenance release 2026.11.24.2
-
-If connection fails, run `diagnose-windows.cmd`. The Windows launcher uses the Windows CA store without disabling TLS validation. See `docs/connection-audit-2026-11-24b.md` for scope and limitations.
-
-# Maintenance release 2026.11.24.1 — November 24, 2026
-
-This package updates the recovered November 11 Windows build, not a replacement app. See [the maintenance audit](docs/connection-audit-2026-11-24.md). Stop the old app, extract into a separate folder, back up and copy `local/data/order-journal.json` if present, then start the new launcher. The callback is unchanged: `http://127.0.0.1:4179/oauth/callback`. The console now prints fixed, non-sensitive sign-in stage diagnostics. Use demo mode or verify account reads first; live authorization and execution are not qualified by this release. Historical test totals below describe earlier releases, not the latest downloadable archive.
-
 # Basket Studio
 
 A personal app for tracking stock and ETF baskets, allocating a chosen amount of buying power, reviewing the resulting trades, and submitting them as one batch.
 
+## Windows release 2026.12.7.1
+
+This release replaces the outdated 2026.11.11.1 Windows download with the current application source, a freshly compiled interface, and the pinned Windows x64 Node.js runtime. It includes the later connection and order-reliability fixes and **My baskets → Sell → Cash target**, including editable sale weights and visible shortfalls.
+
+The Windows launcher uses Windows-trusted certificate authorities while retaining TLS verification. Sign-in failures after the browser returns now distinguish the authorization-code exchange from MCP connection setup, with fixed diagnostic messages that exclude credentials. Run `diagnose-windows.cmd` if the connection still fails; public endpoint checks cannot establish successful account authorization.
+
+**Upgrade:** stop the old app, extract the entire new ZIP into a separate folder, preserve and copy `local/data/order-journal.json` if you have saved records, then double-click the top-level `start-windows.cmd`. Confirm **2026.12.7.1** in the terminal or Connection page. Use `http://127.0.0.1:4179`; the callback remains `http://127.0.0.1:4179/oauth/callback`. Reconnect after restarting because local sign-in credentials remain in memory only.
+
+The Windows release workflow builds and checks the exact source revision before publishing its portable ZIP and checksums. Build and fixture checks do not establish completed Robinhood sign-in, live balance access, or trading eligibility; those remain subject to the connection limits below. Historical test totals in this document describe their respective earlier releases.
+
 ## Download
 
-1. Download the Windows ZIP from [Releases](../../releases).
-2. Extract the entire ZIP, then double-click `start-windows.cmd`. Node.js is included.
+1. Download **Basket-Studio-Windows.zip** from the [latest release](https://github.com/NerdyGeneral/Basket-Trader/releases/latest).
+2. Extract the entire ZIP, then double-click `start-windows.cmd` in the main **Basket-Studio** folder. Node.js and the compiled interface are included.
 3. Use demo mode to try the workspace, or connect through the supported broker authorization flow.
+
+GitHub's **Code → Download ZIP** and the automatically generated **Source code** archives contain development source, not the portable Windows application. Developers using that source must run `npm ci` and `npm run build` before `npm start`. The `source/` folder inside the portable download is for rebuilding; launch the file in its parent folder for normal use.
 
 This download does not include personal allocations, brokerage credentials, or order history.
 
@@ -176,6 +180,8 @@ Cash-only buying power is the default. A reserve leaves that amount out of the p
 ### Sell
 
 In **My baskets**, choose the percentage of that basket's **available assigned shares** to sell. The app considers Robinhood's current sellable quantity, other baskets' assignments, and pending tracked sales. A 25% sale uses 25% of the basket's available shares in each held symbol, including a holding removed from the target mix. Target buy weights do not control the sale. Other baskets retain their assigned shares.
+
+Choose **Cash target** to enter an amount and set the share of gross sale proceeds to raise from each holding. For a $1,000 target, a 60% / 40% split aims for $600 from the first holding and $400 from the second. Sale weights total 100% and apply to this sale. The preview shows estimated shares and proceeds by holding. If a holding cannot cover its share, the preview shows the shortfall and keeps the other allocations as entered. The order review refreshes the available shares and prices before you confirm.
 
 **Local templates** retain the older symbol-based sale behavior: they refer to available holdings in the selected brokerage account rather than their own assigned shares. A template sale is blocked if any included symbol has shares assigned to a tracked basket; use My baskets or explicitly release the assignment first.
 

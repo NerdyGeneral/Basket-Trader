@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import {
   allocateBuy,
   allocateSell,
+  allocateWeightedSell,
   normalizeWeights,
   money,
   type BasketItem,
@@ -175,6 +176,85 @@ test("unrelated short holdings do not invalidate a long basket sale", () => {
   ], 50);
   assert.equal(plan.errors.length, 0);
   assert.equal(plan.orders.length, 1);
+});
+
+test("weighted sales allocate each target cent and convert each slice to sell shares", () => {
+  const holdings = three.map(({ symbol }) => ({ symbol, quantity: 10, availableQuantity: 10, price: 10 }));
+  const plan = allocateWeightedSell(three, holdings, 10.01);
+  assert.deepEqual(plan.errors, []);
+  assert.deepEqual(plan.warnings, []);
+  assert.deepEqual(plan.orders.map(({ symbol, side, quantity, estimatedAmount, dollarAmount }) =>
+    [symbol, side, quantity, estimatedAmount, dollarAmount]), [
+    ["AAPL", "sell", 0.334, 3.34, undefined],
+    ["MSFT", "sell", 0.333, 3.33, undefined],
+    ["NVDA", "sell", 0.334, 3.34, undefined],
+  ]);
+  assert.equal(plan.budget, 10.01);
+  assert.equal(plan.total, 10.01);
+  assert.equal(plan.residual, 0);
+});
+
+test("weighted sales cap quantities and keep unavailable allocations as a shortfall", () => {
+  const plan = allocateWeightedSell([
+    { symbol: "AAPL", weight: 50 },
+    { symbol: "MSFT", weight: 35 },
+    { symbol: "NVDA", weight: 10 },
+    { symbol: "VTI", weight: 5 },
+    { symbol: "QQQ", weight: 0 },
+  ], [
+    { symbol: "AAPL", quantity: 10, availableQuantity: 1.23456789, price: 25 },
+    { symbol: "MSFT", quantity: 30, availableQuantity: 30, price: 5 },
+    { symbol: "NVDA", quantity: 4, availableQuantity: 0, price: null },
+    { symbol: "QQQ", quantity: 5, availableQuantity: 5, price: null },
+  ], 100);
+  assert.deepEqual(plan.errors, []);
+  assert.deepEqual(plan.orders.map(({ symbol, quantity, estimatedAmount }) => [symbol, quantity, estimatedAmount]), [
+    ["AAPL", 1.234567, 30.86],
+    ["MSFT", 7, 35],
+  ]);
+  assert.equal(plan.total, 65.86);
+  assert.equal(plan.residual, 34.14);
+  assert.match(plan.warnings[0], /AAPL: Available shares limit/);
+  assert.match(plan.warnings[1], /NVDA: no shares/);
+  assert.match(plan.warnings[2], /VTI: no shares/);
+  assert.equal(plan.warnings.length, 3);
+});
+
+test("weighted sales report share rounding and exclude orders below the exact minimum", () => {
+  const plan = allocateWeightedSell([
+    { symbol: "BRK.A", weight: 90 },
+    { symbol: "MSFT", weight: 10 },
+  ], [
+    { symbol: "BRK.A", quantity: 1, availableQuantity: 1, price: 700_000 },
+    { symbol: "MSFT", quantity: 1, availableQuantity: 1, price: 3 },
+  ], 10.009);
+  assert.deepEqual(plan.errors, []);
+  assert.equal(plan.budget, 10);
+  assert.deepEqual(plan.orders.map(({ symbol, quantity, estimatedAmount }) => [symbol, quantity, estimatedAmount]), [
+    ["BRK.A", 0.000012, 8.4],
+  ]);
+  assert.equal(plan.total, 8.4);
+  assert.equal(plan.residual, 1.6);
+  assert.match(plan.warnings[0], /rounded down/);
+  assert.match(plan.warnings[1], /BRK.A: Share rounding/);
+  assert.match(plan.warnings[2], /MSFT:.*minimum/);
+});
+
+test("weighted sales validate the target, sale weights and sellable holdings", () => {
+  const items = [{ symbol: "AAPL", weight: 100 }];
+  for (const target of [0, -1, 0.009, NaN, Infinity, 100_000_000.01]) {
+    assert.ok(allocateWeightedSell(items, [holding], target).errors.length > 0);
+  }
+  assert.match(allocateWeightedSell([{ symbol: "AAPL", weight: 99 }], [holding], 100).errors[0], /total 100%/);
+  const unavailableQuote = allocateWeightedSell(items, [{ ...holding, price: null }], 100);
+  assert.match(unavailableQuote.errors[0], /valid positive price/);
+  assert.equal(unavailableQuote.residual, 0);
+  assert.match(allocateWeightedSell(items, [{ ...holding, availableQuantity: 13 }], 100).errors[0], /more sellable shares/);
+  const unavailable = allocateWeightedSell(items, [], 100);
+  assert.equal(unavailable.orders.length, 0);
+  assert.equal(unavailable.residual, 100);
+  assert.match(unavailable.warnings[0], /no shares/);
+  assert.match(unavailable.errors[0], /No sellable/);
 });
 
 test("normalization preserves proportions to basis points without mutating inputs", () => {

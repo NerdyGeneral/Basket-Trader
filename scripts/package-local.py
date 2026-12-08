@@ -126,6 +126,10 @@ def package(destination, runtime=None):
     for name in set(RUNTIME_FILES + source_files):
         if not (ROOT / name).is_file():
             raise ValueError(f'Required package file is missing: {name}')
+    version_match = re.search(r"\bAPP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", (ROOT / 'lib/app-version.mjs').read_text(encoding='utf-8'))
+    if version_match is None:
+        raise ValueError('The shared application version is missing.')
+    application_version = version_match.group(1)
     runtime_metadata = validate_runtime(runtime) if runtime else None
     destination.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile(prefix='basket-package-', suffix='.zip',
@@ -156,9 +160,10 @@ def package(destination, runtime=None):
             if runtime:
                 for name in ['node.exe', 'LICENSE', 'runtime.json']:
                     archive.write(runtime / name, f'Basket-Studio/runtime/{name}')
-            start = (('Basket Studio for Windows x64\n\n' if runtime else 'Basket Studio local edition\n\n')
+            start = (('Basket Studio for Windows x64\n' if runtime else 'Basket Studio local edition\n')
+                     + f'Version: {application_version}\n\n'
                      + '1. Extract the entire ZIP into a folder you control.\n'
-                     '2. On Windows, double-click start-windows.cmd.\n'
+                     '2. On Windows, double-click start-windows.cmd in the main Basket-Studio folder.\n'
                      '   On macOS/Linux, use the cross-platform ZIP and run sh run-local.sh.\n'
                      '3. Keep the terminal window open while using Basket Studio.\n'
                      '4. When finished, choose Shut down local app in the app sidebar,\n'
@@ -169,7 +174,11 @@ def package(destination, runtime=None):
                         if runtime else
                         'This cross-platform edition requires Node.js 22.13 or newer.\n'
                         'Use Basket-Studio-Windows.zip for a bundled Windows runtime.\n')
-                     + '\nYour local records are stored in local/data/order-journal.json.\n'
+                     + '\nThe source subfolder contains developer files; launch from the main folder.\n'
+                     'Download updates: https://github.com/NerdyGeneral/Basket-Trader/releases/latest\n'
+                     'On Windows, choose Basket-Studio-Windows.zip from the release assets.\n'
+                     'GitHub source ZIP downloads require a build before they can run.\n'
+                     '\nYour local records are stored in local/data/order-journal.json.\n'
                      'Preserve that file when upgrading. Local and hosted records do not sync.\n'
                      'You can also type q and press Enter in the server window, or press Ctrl+C.\n'
                      'Shutdown clears sign-in tokens; reconnect after restarting.\n'
@@ -182,17 +191,14 @@ def package(destination, runtime=None):
                      'Wait for the port-closed confirmation before copying your journal\n'
                      'into the new local/data/ folder and running start-windows.cmd.\n'
                      'If it cannot verify the old process, it refuses to stop anything.\n'
-                     'See README.md and docs/connection-audit-2026-11-24.md for fixes and limits.\n'
+                     'See README.md for this release\'s fixes and connection verification limits.\n'
                      'The terminal reports OAuth stages without credentials. Keep it open.\n'
                      'If sign-in fails, run diagnose-windows.cmd and share connection-diagnostics.txt.\n'
                      'Start in demo mode; no live authorization or trade was tested.\n')
             archive.writestr('Basket-Studio/START-HERE.txt', start)
-            version_match = re.search(r"\bAPP_VERSION\s*=\s*['\"]([^'\"]+)['\"]", (ROOT / 'lib/app-version.mjs').read_text(encoding='utf-8'))
-            if version_match is None:
-                raise ValueError('The shared application version is missing.')
             metadata = {
                 'format_version': 1,
-                'application_version': version_match.group(1),
+                'application_version': application_version,
                 'edition': 'windows-x64-portable' if runtime else 'cross-platform',
                 'runtime': runtime_metadata,
                 'runtime_files': {name: digest((ROOT / name).read_bytes()) for name in RUNTIME_FILES},

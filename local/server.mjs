@@ -10,6 +10,7 @@ import { BrokerService, AppError } from './broker-service.mjs';
 import { LocalConnectionSession } from './connection-session.mjs';
 import { LocalShutdown } from './shutdown.mjs';
 import { oauthCallbackArguments, oauthCallbackResult } from '../lib/oauth-callback.mjs';
+import { callbackDiagnostic } from './network-diagnostics.mjs';
 import { APP_VERSION } from '../lib/app-version.mjs';
 
 const directory = dirname(fileURLToPath(import.meta.url));
@@ -130,6 +131,8 @@ const server = http.createServer(async (req, res) => {
         const result = oauthCallbackResult(error);
         // Fixed labels only: never log provider error text, URLs, state or codes.
         console.log(`[OAuth] Callback not completed (${result}).`);
+        const diagnostic = callbackDiagnostic(error);
+        if (diagnostic) console.log(`[OAuth] ${diagnostic}`);
         res.writeHead(303, { ...baseHeaders(), Location: `/?connection_error=${result}` });
       }
       res.end(); return;
