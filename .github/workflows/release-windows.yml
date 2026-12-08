@@ -25,11 +25,20 @@ jobs:
     outputs:
       version: ${{ steps.release.outputs.version }}
       source_sha: ${{ steps.release.outputs.source_sha }}
-    env:
-      BASKET_RELEASE_DIR: ${{ runner.temp }}/basket-windows-release
-      BASKET_RUNTIME_DIR: ${{ runner.temp }}/basket-windows-runtime
-      BASKET_EXTRACT_DIR: ${{ runner.temp }}/basket-windows-extracted
     steps:
+      - name: Initialize temporary release directories
+        shell: pwsh
+        run: |
+          # runner.temp cannot be referenced in jobs.<job>.env.
+          $basketPaths = @{
+            BASKET_RELEASE_DIR = 'basket-windows-release'
+            BASKET_RUNTIME_DIR = 'basket-windows-runtime'
+            BASKET_EXTRACT_DIR = 'basket-windows-extracted'
+          }
+          foreach ($entry in $basketPaths.GetEnumerator()) {
+            "$($entry.Key)=$(Join-Path $env:RUNNER_TEMP $entry.Value)" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          }
+
       # Action commit pins verified against their official GitHub release tags.
       - name: Check out the exact event commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
